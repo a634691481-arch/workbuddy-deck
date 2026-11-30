@@ -324,45 +324,62 @@ pub async fn reload_workbuddy_page() -> bool {
         .is_ok()
 }
 
-/// 热切换身份探测：在 WorkBuddy 页面里搜 localStorage + cookie 是否出现目标 uid。
+/// 页面当前身份的取值脚本：`accountSnapshot` 优先，`lastApplied::__identity` 兜底。
 ///
-/// - `Some(true)`  = 只找到目标 uid → 页面身份已切到新账号
-/// - `Some(false)` = 只找到切换前 uid → 页面身份仍是旧账号
-/// - `None`        = CDP 不可用 / 两个都出现或都没出现（无法判断，调用方不得赌）
+/// - `accountSnapshot` 是客户端**本次启动**带进来的账号快照（URL 查询参数，
+///   双重 URL 编码）。它随 auth 文件一起变，是唯一"真正在用的账号"的凭据。
+/// - `workbuddy.appearance.lastApplied::__identity` 是**外观**状态，切换账号并重启
+///   后仍停在旧 uid（2026-11-30 实测：库里已归新账号，这个键还是旧账号）。
 ///
-/// 不猜 localStorage 的键名：直接对整个序列化结果做子串匹配，uid 是 32 位
-/// 十六进制，作为子串足够特异。
-/// 当前页面身份 uid：读 WorkBuddy 唯一标识当前账号的 localStorage 键。
-///
-/// 比 auth 文件可靠——auth 文件可能被外部改写或存在多档位，
-/// 而页面上的 `lastApplied::__identity` 就是客户端此刻在用的身份。
+/// 旧实现只读后者，导致探测恒判「身份没跟上」，触发会话池回退——
+/// 新账号登录 + 旧账号会话池 = 侧栏空白，就是那次事故的现场。
+const PAGE_UID_JS: &str = concat!(
+    "(function(){try{",
+    "var q=new URLSearchParams(location.search),s=q.get('accountSnapshot'),uid='';",
+    "if(s){for(var i=0;i<2;i++){try{s=decodeURIComponent(s);}catch(e){break;}}",
+    "try{var o=JSON.parse(s);if(o&&o.uid)uid=String(o.uid);}catch(e){}}",
+    "if(!uid){var r=localStorage.getItem('workbuddy.appearance.lastApplied::__identity')||'';",
+    "uid=(r.split('::::')[0])||'';}",
+    "return uid;}catch(e){return '';}})()"
+);
+
+/// 当前页面身份 uid：先读启动参数里的 `accountSnapshot`，再退回外观键。
 pub async fn current_identity_uid() -> Option<String> {
     let session = workbuddy_page(false).await?;
-    let js = "(function(){try{var r=localStorage.getItem('workbuddy.appearance.lastApplied::__identity')||'';var id=r.split('::::')[0];return id||'';}catch(e){return '';}})()";
-    match session.evaluate(js).await {
+    match session.evaluate(PAGE_UID_JS).await {
         Ok(Value::String(id)) if !id.is_empty() => Some(id),
         _ => None,
     }
 }
 
+/// 热切换身份探测：页面当前身份是否已经变成目标 uid。
+///
+/// - `Some(true)`  = 页面身份已是目标 uid
+/// - `Some(false)` = 页面身份仍是切换前 uid
+/// - `None`        = CDP 不可用 / 身份读不出来（无法判断，调用方不得赌）
+///
+/// 口径见 [`PAGE_UID_JS`]：`accountSnapshot` 优先。只有老客户端没有该参数时才退回
+/// 全串搜索——那条路两个 uid 会同时命中，只能给出 `None`。
 pub async fn probe_identity_uid(from_uid: &str, to_uid: &str) -> Option<bool> {
     if from_uid.is_empty() || to_uid.is_empty() || from_uid == to_uid {
         return None;
     }
-    let Some(session) = workbuddy_page(false).await else {
-        return None;
-    };
-    // 2026-11-27 修：旧实现把整个 localStorage + cookie 拼成字符串搜 uid。
-    // WorkBuddy 的 localStorage 里有**每个**登录过的账号的键
-    // （`workbuddy.appearance.*::<uid>`、`conversationList:failedSeenIds:user:<uid>`），
-    // 两个 uid 永远同时命中 → 恒为 unknown → 每次都走「探测不出来→重启兜底」。
-    //
-    // 现在只读唯一标识当前身份的那个键：`workbuddy.appearance.lastApplied::__identity`
-    // 形如 `<uid>::::personal`。键不存在时才退回旧的全串搜索（老版本客户端）。
+    let session = workbuddy_page(false).await?;
+    if let Ok(Value::String(id)) = session.evaluate(PAGE_UID_JS).await {
+        if id == to_uid {
+            return Some(true);
+        }
+        if id == from_uid {
+            return Some(false);
+        }
+        if !id.is_empty() {
+            // 读到一个既不是 from 也不是 to 的 uid：页面停在别的账号，按"没跟上"处理。
+            return Some(false);
+        }
+    }
+    // 老客户端（无 accountSnapshot、无外观键）：全串搜索只能证明"出现过"，不足以判定。
     let js = format!(
         "(function(){{try{{
-         var id=(localStorage.getItem('workbuddy.appearance.lastApplied::__identity')||'').split('::::')[0];
-         if(id){{ if(id==='{to}') return 'to'; if(id==='{from}') return 'from'; return 'unknown'; }}
          var s=String(JSON.stringify(localStorage))+String(document.cookie);
          var a=s.indexOf('{from}')>=0,b=s.indexOf('{to}')>=0;
          if(b&&!a)return 'to'; if(a&&!b)return 'from'; return 'unknown';

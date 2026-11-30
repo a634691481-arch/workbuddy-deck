@@ -140,9 +140,12 @@ StatusBar   24px  ● READY · 最近刷新 · 账号数 · 日志数
   **禁止再传 `replace_sessions=true`**：那会物理删除目标账号的会话（历史上因此丢过 20 条上下文，
   只能靠 `~/.wb-switch/backups/switch-preflight-*` 逐条恢复）。自动切换同样用 false。
   **热切换三步**（commands.rs switch_workbuddy_account）：①restart=false 只写认证+校验；
-  ②运行中划归（WAL 短事务 + 5s 忙等）；③CDP reload + `cdp::probe_identity_uid` 探测页面身份——
-  新号=完成（约 1–2s）；旧号=反向划归还原归属并如实报「需重启重试」；探测不了/划归失败=
-  自动回退重启路径（关进程→划归/已划归→拉起）。返回值带 `mode`：hot / hot_restored / restart_fallback。
+  ②运行中划归（WAL 短事务 + 5s 忙等）；③CDP reload + `cdp::probe_identity_uid` 探测页面身份
+  （**读 URL 的 `accountSnapshot`**，不是 `lastApplied::__identity`——后者是外观状态，切号后仍是旧 uid）。
+  新号=完成（约 1–2s）；旧号/探测不了=**重启客户端让新认证生效**后复探，绝不反向划归。
+  返回值带 `mode`：hot / hot_restarted / hot_unverified。
+  **认证写成功之后禁止回退会话归属**：回退只退一半（认证仍是新账号），界面按新 uid 查库必然为空，
+  就是 2026-11-30「切完账号会话/空间全没了」的现场。只能往前修，不能往回退。
   进度经 `switch-progress` 推送，确认弹框「上下文只有一套、划归新账号、优先热切换」。
   **该命令不抛 Err**：失败返回 `{ ok:false, result, stage, identity, rolledBack, error }`，前端必须判 `ok`。
   三态语义：`blocked`（未动认证）/ `rolled_back`（已还原认证）/ `ok`。失败现场留在弹框里。

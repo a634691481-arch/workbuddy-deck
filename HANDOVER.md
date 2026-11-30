@@ -44,8 +44,8 @@ WorkBuddy 多账号控制台。形态：**后台哨兵 + CDP 注入**。
 
 关键实现细节：
 
-- **热切换**：`switch_workbuddy_account` 默认 `restart=false`，写认证 → 会话池软替换 → CDP reload → `probe_identity_uid` 探测；探测失败才回退重启。返回 `mode: hot / hot_restored / restart_fallback`。
-- **会话可见性**：WorkBuddy 按 `sessions.user_id` 过滤。切换 = 目标账号旧会话进隔离区 + 当前池改挂目标 uid，一次事务完成。
+- **热切换**：`switch_workbuddy_account` 默认 `restart=false`，写认证 → 会话池软替换 → CDP reload → `probe_identity_uid` 探测（读 URL `accountSnapshot`）；页面没跟上就重启客户端复探，认证写成功后**不回退**会话归属。返回 `mode: hot / hot_restarted / hot_unverified`。
+- **会话可见性**：WorkBuddy 按 `sessions.user_id` 和「空间 owner」双重过滤。切换 = 目标账号旧会话进隔离区 + 当前池改挂目标 uid，一次事务完成；跨号复制会话时 `space_id` 必须按空间名映射到目标账号的同名空间，否则会话在、分组全空。
 - **注入图标**：`crates/wb-switch-core/src/modules/cdp.rs` 里 `WIDGET_VERSION`（当前 9），改图标要递增；`window.__wbDeckUrl` 暴露面板 URL（含 token）。
 - **更新**：`useUpdate.ts` 模块级状态；`latest.json` + minisign；有更新时侧栏「设置」出现危险色小方块。
 

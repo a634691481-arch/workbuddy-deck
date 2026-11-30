@@ -563,6 +563,193 @@ fn session_row_owner(paths: &SessionPaths, cid: &str) -> Option<String> {
     .flatten()
 }
 
+/// 读一行 spaces（列名 + 值），供跨号复制时按名字映射空间用。
+fn read_source_space_row(
+    conn: &Connection,
+    space_id: &str,
+) -> Option<Vec<(String, rusqlite::types::Value)>> {
+    let mut stmt = conn.prepare("SELECT * FROM spaces WHERE id = ?1").ok()?;
+    let cols: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+    let mut rows = stmt.query([space_id]).ok()?;
+    let row = rows.next().ok()??;
+    let values = cols
+        .into_iter()
+        .enumerate()
+        .map(|(i, col)| {
+            let value = row
+                .get::<_, rusqlite::types::Value>(i)
+                .unwrap_or(rusqlite::types::Value::Null);
+            (col, value)
+        })
+        .collect();
+    Some(values)
+}
+
+/// 在目标库里建一条同名空间（列取目标表与源行的交集，缺省列交给库默认值）。
+///
+/// `spaces.deleted_at` 是 NOT NULL DEFAULT -1：新行必须显式写 -1，
+/// 写 NULL 会直接违反约束（`-1` 是"未删除"哨兵，真实删除是毫秒时间戳）。
+fn insert_space_copy(
+    conn: &Connection,
+    source_row: &[(String, rusqlite::types::Value)],
+    new_id: &str,
+    target_uid: &str,
+) -> Result<(), String> {
+    let target_cols = {
+        let stmt = conn
+            .prepare("SELECT * FROM spaces LIMIT 0")
+            .map_err(|error| format!("读取目标空间表失败：{error}"))?;
+        stmt.column_names()
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>()
+    };
+    let now = now_ms();
+    let mut cols: Vec<String> = Vec::with_capacity(target_cols.len());
+    let mut vals: Vec<rusqlite::types::Value> = Vec::with_capacity(target_cols.len());
+    for col in &target_cols {
+        let source_value = source_row
+            .iter()
+            .find(|(name, _)| name == col)
+            .map(|(_, value)| value.clone());
+        let value = match col.as_str() {
+            "id" => rusqlite::types::Value::Text(new_id.to_string()),
+            "user_id" => rusqlite::types::Value::Text(target_uid.to_string()),
+            "created_at" | "updated_at" | "last_activity_at" => {
+                rusqlite::types::Value::Integer(now)
+            }
+            "deleted_at" => rusqlite::types::Value::Integer(-1),
+            "pinned" => rusqlite::types::Value::Integer(0),
+            "status" => rusqlite::types::Value::Text("active".to_string()),
+            _ => match source_value {
+                Some(value) => value,
+                None => continue,
+            },
+        };
+        cols.push(col.clone());
+        vals.push(value);
+    }
+    let placeholders = cols.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+    let sql = format!(
+        "INSERT INTO spaces ({}) VALUES ({placeholders})",
+        cols.join(", ")
+    );
+    let params: Vec<&rusqlite::types::Value> = vals.iter().collect();
+    conn.execute(&sql, rusqlite::params_from_iter(params))
+        .map_err(|error| format!("空间记录保存失败：{error}"))?;
+    Ok(())
+}
+
+/// 把源账号的 `space_id` 映射到目标账号的**同名空间**：同名复用，缺了就建一条。
+///
+/// 每个账号各自有一套同名空间（id 不同）。跨号复制若原样沿用源 id，界面按
+/// 「空间 owner = 当前账号」过滤后，会话就落在一个不属于自己的空间里——「分组/空间」
+/// 整块为空（2026-11-30 现场：只剩 2 个挂 user 空间的会话能成组）。
+///
+/// 返回 `None` 表示判断不了（空间行两边都查不到），调用方保留原值。
+fn remap_space_for_uid(
+    source_paths: &SessionPaths,
+    target_conn: &Connection,
+    source_space_id: &str,
+    target_uid: &str,
+) -> Option<String> {
+    // 目标库里就有这个 id：同库复制，或是本账号自己的空间，直接用。
+    let local: Option<(String, Option<String>)> = target_conn
+        .query_row(
+            "SELECT name, user_id FROM spaces WHERE id = ?1",
+            [source_space_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .ok();
+    if let Some((_, Some(owner))) = &local {
+        if owner == target_uid {
+            return Some(source_space_id.to_string());
+        }
+    }
+    // 名字来源：优先本库（同行存在则已拿到），否则回源库读。
+    let name = match local {
+        Some((name, _)) => name,
+        None => {
+            let src_db = source_paths.workbuddy_db();
+            let conn = open_db(&src_db, true)?;
+            if !table_exists(&conn, "spaces") {
+                return None;
+            }
+            let row = read_source_space_row(&conn, source_space_id)?;
+            row.iter()
+                .find(|(col, _)| col == "name")
+                .and_then(|(_, value)| match value {
+                    rusqlite::types::Value::Text(name) => Some(name.clone()),
+                    _ => None,
+                })?
+        }
+    };
+    if name.trim().is_empty() {
+        return None;
+    }
+    // 目标账号下的同名空间。
+    let existing: Option<String> = target_conn
+        .query_row(
+            "SELECT id FROM spaces WHERE user_id = ?1 AND name = ?2 AND deleted_at < 0 \
+             ORDER BY updated_at DESC LIMIT 1",
+            rusqlite::params![target_uid, name],
+            |row| row.get(0),
+        )
+        .ok();
+    if let Some(id) = existing {
+        return Some(id);
+    }
+    // 没有就建：按源行克隆，id/user_id/时间戳/deleted_at 换掉。
+    let source_row = {
+        let src_db = source_paths.workbuddy_db();
+        let conn = open_db(&src_db, true)?;
+        if !table_exists(&conn, "spaces") {
+            return None;
+        }
+        read_source_space_row(&conn, source_space_id)?
+    };
+    let new_id = uuid::Uuid::new_v4().to_string();
+    insert_space_copy(target_conn, &source_row, &new_id, target_uid).ok()?;
+    Some(new_id)
+}
+
+/// 修正跨号空间引用：把 `uid` 名下、`space_id` 指向**别的账号**空间的会话，
+/// 按空间**名字**改挂到本账号的同名空间。
+///
+/// 只在两件事同时成立时动手：本账号确实存在同名未删空间、原引用确实不属于本账号。
+/// 修不了的行原地不动——宁可不动，也不要把会话挂到错的空间上。
+///
+/// 这是历史遗留错位的兜底：Deck 早期版本复制会话时原样沿用了源账号的 `space_id`，
+/// 界面按「空间 owner = 当前账号」过滤，分组整块不显示（2026-11-30）。
+fn repair_cross_account_space_refs(tx: &rusqlite::Transaction, uid: &str) -> Result<usize, String> {
+    let has_spaces = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='spaces')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        == 1;
+    if !has_spaces {
+        return Ok(0);
+    }
+    tx.execute(
+        "UPDATE sessions SET space_id = (
+             SELECT t.id FROM spaces t JOIN spaces src ON src.id = sessions.space_id
+             WHERE t.user_id = ?1 AND t.deleted_at < 0 AND t.name = src.name
+             LIMIT 1)
+         WHERE user_id = ?1
+           AND space_id IS NOT NULL AND space_id NOT IN ('', '-1')
+           AND NOT EXISTS (
+             SELECT 1 FROM spaces own WHERE own.id = sessions.space_id AND own.user_id = ?1)
+           AND EXISTS (
+             SELECT 1 FROM spaces t JOIN spaces src ON src.id = sessions.space_id
+             WHERE t.user_id = ?1 AND t.deleted_at < 0 AND t.name = src.name)",
+        rusqlite::params![uid],
+    )
+    .map_err(|error| format!("修正空间引用失败: {error}"))
+}
+
 /// 在 workbuddy.db 中把源会话行复制为新 id（动态列，覆盖 id/user_id/时间戳）。
 ///
 /// 跨档时源行与目标行分属两个库：源行从 `source_paths` 读取（跨档用只读连接），
@@ -628,6 +815,20 @@ fn insert_session_copy(
             "user_id" => rusqlite::types::Value::Text(target_uid.to_string()),
             "created_at" | "updated_at" => rusqlite::types::Value::Integer(now_ms()),
             "deleted_at" => rusqlite::types::Value::Null,
+            // 空间归属必须跟着账号走：沿用源 id 会让会话落进别的账号的空间，
+            // 界面按 owner 过滤后分组整块消失（2026-11-30）。
+            "space_id" => {
+                let mapped = match &value {
+                    rusqlite::types::Value::Text(sid) if !sid.is_empty() => {
+                        remap_space_for_uid(source_paths, &conn, sid, target_uid)
+                    }
+                    _ => None,
+                };
+                match mapped {
+                    Some(id) => rusqlite::types::Value::Text(id),
+                    None => value,
+                }
+            }
             _ => value,
         };
         cols.push(col.clone());
@@ -998,6 +1199,10 @@ fn reassign_session_pool_at(db: &Path, from_uid: &str, to_uid: &str) -> Result<P
     park(&tx, "spaces")?;
     adopt(&tx, "sessions")?;
     adopt(&tx, "spaces")?;
+    // 补漏：历史遗留的跨号引用（会话挂在别的账号的同名空间上）按名字就地修正。
+    // 这些行不是本次搬出来的，但它们是「切完账号分组整块消失」的直接原因，
+    // 每次划归顺手治好，避免一次错位要靠人肉 SQL 修。
+    let _ = repair_cross_account_space_refs(&tx, to_uid);
     tx.commit()
         .map_err(|error| format!("提交划归失败: {error}"))?;
     Ok(PoolMove {
@@ -10674,5 +10879,137 @@ mod tests {
             recovery.needs_recovery[0].reason
         );
         assert_eq!(body_bytes(&env, &target_id), target_before);
+    }
+
+    /// 跨号复制必须按**名字**把 space_id 落到目标账号自己的空间上。
+    ///
+    /// 2026-11-30 事故：沿用源账号的 space_id，界面按「空间 owner = 当前账号」过滤，
+    /// 会话全在、分组整块不显示。这里覆盖"目标账号已有同名空间"这条主路径。
+    #[test]
+    fn remap_space_uses_same_named_space_of_target_account() {
+        let env = Env::new("space-remap-existing");
+        let db = env.paths.workbuddy_db();
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE spaces (
+                id TEXT PRIMARY KEY,
+                user_id TEXT,
+                name TEXT,
+                status TEXT,
+                deleted_at INTEGER NOT NULL DEFAULT -1,
+                created_at INTEGER,
+                updated_at INTEGER
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO spaces (id, user_id, name, status, deleted_at) VALUES
+             ('src-space', 'uid-src', 'qqfarm', 'active', -1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO spaces (id, user_id, name, status, deleted_at) VALUES
+             ('dst-space', 'uid-dst', 'qqfarm', 'active', -1)",
+            [],
+        )
+        .unwrap();
+
+        let mapped = remap_space_for_uid(&env.paths(), &conn, "src-space", "uid-dst");
+        assert_eq!(mapped.as_deref(), Some("dst-space"));
+        // 本账号自己的空间不动。
+        assert_eq!(
+            remap_space_for_uid(&env.paths(), &conn, "dst-space", "uid-dst").as_deref(),
+            Some("dst-space")
+        );
+    }
+
+    /// 目标账号没有同名空间时按源行克隆一条，字段（名字/归属/未删哨兵）必须对。
+    #[test]
+    fn remap_space_creates_missing_target_space() {
+        let env = Env::new("space-remap-create");
+        let db = env.paths.workbuddy_db();
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE spaces (
+                id TEXT PRIMARY KEY,
+                user_id TEXT,
+                name TEXT,
+                status TEXT,
+                deleted_at INTEGER NOT NULL DEFAULT -1,
+                created_at INTEGER,
+                updated_at INTEGER
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO spaces (id, user_id, name, status, deleted_at) VALUES
+             ('only-src', 'uid-src', '去水印', 'active', -1)",
+            [],
+        )
+        .unwrap();
+
+        let mapped = remap_space_for_uid(&env.paths(), &conn, "only-src", "uid-dst")
+            .expect("目标账号缺同名空间时应克隆一条");
+        assert_ne!(mapped, "only-src");
+        let row: (String, String, i64) = conn
+            .query_row(
+                "SELECT user_id, name, deleted_at FROM spaces WHERE id = ?1",
+                [&mapped],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row.0, "uid-dst");
+        assert_eq!(row.1, "去水印");
+        assert_eq!(row.2, -1, "deleted_at 必须是未删哨兵 -1，不能是 NULL");
+    }
+
+    /// 划归时的补漏：历史错位的会话按名字改挂回本账号同名空间。
+    #[test]
+    fn repair_repoints_cross_account_space_refs_by_name() {
+        let env = Env::new("space-repair");
+        let db = env.paths.workbuddy_db();
+        let mut conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                user_id TEXT,
+                space_id TEXT,
+                deleted_at INTEGER
+            );
+            CREATE TABLE spaces (
+                id TEXT PRIMARY KEY,
+                user_id TEXT,
+                name TEXT,
+                deleted_at INTEGER NOT NULL DEFAULT -1
+            );",
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO spaces (id, user_id, name, deleted_at) VALUES
+                ('me-qq', 'uid-me', 'qqfarm', -1),
+                ('old-qq', 'uid-old', 'qqfarm', -1),
+                ('old-lonely', 'uid-old', '没人对应', -1);
+             INSERT INTO sessions (id, user_id, space_id, deleted_at) VALUES
+                ('s-fix', 'uid-me', 'old-qq', NULL),
+                ('s-keep', 'uid-me', 'old-lonely', NULL),
+                ('s-own', 'uid-me', 'me-qq', NULL);",
+        )
+        .unwrap();
+
+        let tx = conn.transaction().unwrap();
+        let fixed = repair_cross_account_space_refs(&tx, "uid-me").unwrap();
+        tx.commit().unwrap();
+        assert_eq!(fixed, 1, "只有 s-fix 该被改挂");
+
+        let space_of = |id: &str| -> String {
+            conn.query_row("SELECT space_id FROM sessions WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(space_of("s-fix"), "me-qq");
+        assert_eq!(space_of("s-keep"), "old-lonely", "没有同名空间就不动");
+        assert_eq!(space_of("s-own"), "me-qq", "本来就对的不动");
     }
 }

@@ -986,45 +986,79 @@ pub async fn switch_workbuddy_account(app: tauri::AppHandle, account_id: String)
         return payload;
     }
 
-    // ③ 刷新页面并核实身份。**不重启客户端**；探测不到只标 unverified。
+    // ③ 刷新页面并核实身份。认证**已经**写成新账号了——从这一刻起绝不再回退会话归属。
+    //
+    // 2026-11-30 事故复盘：旧实现把探测到的 `Some(false)`（页面还是旧 uid）当成
+    // 「切换失败」，调 `reassign_session_pool(to, from)` 把刚划归过去的会话池搬回旧账号，
+    // 但认证留在新账号。结果：新账号按自己的 uid 查库 → 一条会话都没有，看起来就是
+    // 「切完账号会话全没了」。数据一直在，只是归属和登录身份错位。
+    //
+    // 现在的口径：认证写成功 = 数据归属必须跟着认证走，只能往前修（重启客户端让新认证
+    // 生效），不能往回退。探测不到就如实标 unverified，让人按 Ctrl+R。
     let _ = wb_switch_core::modules::cdp::reload_workbuddy_page().await;
     let mut mode = "hot";
     let mut identity = "effective";
     if moved.is_some() {
-        let mut verdict: Option<bool> = None;
+        let mut confirmed = false;
+        let mut restarted = false;
         for _ in 0..8 {
             tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-            verdict =
-                wb_switch_core::modules::cdp::probe_identity_uid(&before_uid, &expected_uid).await;
-            if verdict.is_some() {
+            if wb_switch_core::modules::cdp::probe_identity_uid(&before_uid, &expected_uid).await
+                == Some(true)
+            {
+                confirmed = true;
                 break;
             }
         }
-        match verdict {
-            Some(true) => {}
-            Some(false) => {
-                mode = "hot_restored";
-                identity = "identity-mismatch";
-                let vv = variant.expect("有划归就必然有档位");
-                let (from, to) = (before_uid.clone(), expected_uid.clone());
+        if !confirmed {
+            // 页面没跟上新认证：重启客户端让 auth 生效。数据已归新账号，重启只会让它变对。
+            let _ = app.emit(
+                "switch-progress",
+                json!({ "message": "客户端未接受新身份，正在重启 WorkBuddy…" }),
+            );
+            if let Some(v) = variant {
+                restarted = true;
+                let port = wb_switch_core::modules::config::load_cdp_config()
+                    .get("ports")
+                    .and_then(|value| value.as_array())
+                    .and_then(|rows| rows.first())
+                    .and_then(|value| value.as_u64())
+                    .unwrap_or(9222) as u16;
                 let _ = tauri::async_runtime::spawn_blocking(move || {
-                    let _ = wb_switch_core::modules::session::reassign_session_pool(vv, &to, &from);
+                    wb_switch_core::modules::process::restart_workbuddy_with_cdp(v, port, 15)
                 })
                 .await;
-                let _ = wb_switch_core::modules::cdp::reload_workbuddy_page().await;
-                let _ = app.emit(
-                    "switch-progress",
-                    json!({ "message": "客户端未接受新身份，已还原会话归属（未重启）" }),
-                );
+                // 重启后旧 CDP 会话已失效：强制重连再探。
+                let _ = wb_switch_core::modules::cdp::workbuddy_page(true).await;
+                for _ in 0..20 {
+                    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                    if wb_switch_core::modules::cdp::probe_identity_uid(&before_uid, &expected_uid)
+                        .await
+                        == Some(true)
+                    {
+                        confirmed = true;
+                        break;
+                    }
+                }
             }
-            None => {
-                mode = "hot_unverified";
-                identity = "identity-unverified";
-                let _ = app.emit(
-                    "switch-progress",
-                    json!({ "message": "已完成切换（身份未探测到，如界面未更新按 Ctrl+R）" }),
-                );
-            }
+        }
+        if confirmed {
+            mode = if restarted { "hot_restarted" } else { "hot" };
+            let _ = app.emit(
+                "switch-progress",
+                json!({ "message": if restarted {
+                    "已重启客户端并确认新身份"
+                } else {
+                    "已切换到新账号"
+                } }),
+            );
+        } else {
+            mode = "hot_unverified";
+            identity = "identity-unverified";
+            let _ = app.emit(
+                "switch-progress",
+                json!({ "message": "已完成切换，数据已归属新账号；没探测到客户端身份，如界面仍是旧账号请按 Ctrl+R 或重开 WorkBuddy" }),
+            );
         }
     }
 
