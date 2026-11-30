@@ -128,15 +128,32 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           $ErrorActionPreference = 'Stop'
-          Write-Host "== install Inno Setup =="
-          choco install innosetup -y --no-progress
-          $candidates = @(
-            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
-            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
-            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
-          )
-          $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-          if (-not $iscc) { throw "ISCC.exe not found. candidates: $($candidates -join ' | ')" }
+          function Find-Iscc {
+            $paths = @(
+              "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            )
+            return $paths | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+
+          Write-Host "== locate Inno Setup =="
+          $iscc = Find-Iscc
+          if (-not $iscc) {
+            Write-Host "not found, installing via choco"
+            choco install innosetup -y --no-progress --force
+            Write-Host "choco exit=$LASTEXITCODE"
+            $iscc = Find-Iscc
+          }
+          if (-not $iscc) {
+            Write-Host "choco did not produce ISCC, falling back to official installer"
+            $dl = Join-Path $env:TEMP 'innosetup.exe'
+            Invoke-WebRequest 'https://jrsoftware.org/download.php/is.exe' -OutFile $dl -UseBasicParsing
+            Start-Process -FilePath $dl -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait
+            $iscc = Find-Iscc
+          }
+          if (-not $iscc) { throw "ISCC.exe not found after install" }
           Write-Host "ISCC=$iscc"
 
           $ver = (Get-Content package.json -Raw | ConvertFrom-Json).version
@@ -149,7 +166,7 @@ jobs:
 
           if (-not $env:TAURI_SIGNING_PRIVATE_KEY) { throw "TAURI_SIGNING_PRIVATE_KEY is empty" }
           Write-Host "== sign $setup =="
-          npx tauri signer sign $setup
+          npx tauri signer sign --app-version $ver $setup
           if ($LASTEXITCODE -ne 0) { throw "signer failed exit=$LASTEXITCODE" }
           if (-not (Test-Path "$setup.sig")) { throw "signature file not produced" }
           $sig = (Get-Content "$setup.sig" -Raw).Trim()
