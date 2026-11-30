@@ -58,13 +58,65 @@ pub fn panel_url() -> Option<String> {
 /// 跨进程没有共享状态，只能靠探端口：能连上就说明有人占着。用途是拦住
 /// 「GUI 版还开着、又起一个 headless」——两个 widget daemon 会在 WorkBuddy
 /// 页面里各注入一个图标，用户看到的是重复悬浮球。
-pub fn already_serving() -> bool {
+/// 探测某个端口上的是不是**我们自己的**桥（不是随便什么占端口的程序）。
+///
+/// `/__deck_diag` 免 token、返回带 `"ok"` 的 JSON：拿到它才算自己人。
+/// 只 connect 成功就认定「已有实例」会把别的程序误判成我们的，导致双击图标永远没反应。
+fn probe_ours(port: u16) -> bool {
+    use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream};
     use std::time::Duration;
-    PORT_CANDIDATES.iter().any(|port| {
-        let addr = SocketAddr::from(([127, 0, 0, 1], *port));
-        TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
-    })
+    let Ok(mut stream) = TcpStream::connect_timeout(
+        &SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_millis(300),
+    ) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
+    let req = "GET /__deck_diag HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 512];
+    match stream.read(&mut buf) {
+        Ok(n) if n > 0 => {
+            let text = String::from_utf8_lossy(&buf[..n]);
+            text.contains("200") && text.contains("\"ok\"")
+        }
+        _ => false,
+    }
+}
+
+/// 请求已存在的哨兵重新拉起客户端（重复双击时用；失败返回 false）。
+pub fn wake_existing() -> bool {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+    for port in PORT_CANDIDATES {
+        if !probe_ours(port) {
+            continue;
+        }
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) else {
+            continue;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
+        let req = "POST /__wake HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        if stream.write_all(req.as_bytes()).is_err() {
+            continue;
+        }
+        let mut buf = [0u8; 64];
+        if let Ok(n) = stream.read(&mut buf) {
+            if String::from_utf8_lossy(&buf[..n]).contains("200") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn already_serving() -> bool {
+    PORT_CANDIDATES.iter().any(|port| probe_ours(*port))
 }
 
 /// 启动服务并返回面板 URL。重复调用返回同一个 URL。
@@ -186,6 +238,12 @@ async fn route(app: &AppHandle, token: &str, req: &Request) -> Reply {
             "application/json; charset=utf-8".to_string(),
             serde_json::to_vec_pretty(&asset::diag(app).await).unwrap_or_default(),
         ),
+        // 无 token 的本地唤醒：重复双击图标时，新进程请求已存在的哨兵重新拉起客户端。
+        // 只绑 127.0.0.1，动作仅限「客户端没跑就拉起」，没有其它副作用。
+        ("POST", "/__wake") => {
+            crate::launcher::wake_client(app.clone());
+            (200, "application/json".to_string(), b"{\"ok\":true}".to_vec())
+        }
         ("GET", _) => asset::serve(app, &req.path, &req.query).await,
         _ => (
             405,

@@ -18,6 +18,30 @@ use wb_switch_core::modules::variant::WbVariant;
 const DEFAULT_PORT: u16 = 9222;
 
 #[cfg(target_os = "windows")]
+/// 客户端被关掉、哨兵还活着时，由「重复双击图标」触发一次重新拉起。
+/// 客户端在跑就什么都不做（第二次点击等于无操作，不会产生第二个实例）。
+pub fn wake_client(app: AppHandle) {
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+    let variant = wb_switch_core::modules::variant::WbVariant::Cn;
+    let running = wb_switch_core::modules::process::is_workbuddy_running(variant);
+    let cdp_up = TcpStream::connect_timeout(
+        &SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT)),
+        Duration::from_millis(300),
+    )
+    .is_ok();
+    if running && cdp_up {
+        return; // 客户端正常且带调试端口：无事可做
+    }
+    if running {
+        // 在跑但没端口（用户手动起的）：走前置校验，它会提示「关闭并继续」。
+        eprintln!("[deck] 客户端在跑但没有调试端口，进入前置校验");
+    } else {
+        eprintln!("[deck] 客户端未运行，按唤醒请求重新拉起");
+    }
+    spawn_preflight(app);
+}
+
 pub fn spawn_preflight(app: AppHandle) {
     tauri::async_runtime::spawn_blocking(move || {
         if let Err(error) = run(&app) {

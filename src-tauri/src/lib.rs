@@ -161,7 +161,17 @@ pub fn run() {
                 if deck_http::already_serving() {
                     std::thread::sleep(std::time::Duration::from_millis(800));
                     if deck_http::already_serving() {
-                        eprintln!("[deck] 已有实例在运行（本地桥端口被占用），本次退出");
+                        // 已有哨兵：让它在客户端被关掉时重新拉起，然后本进程退出。
+                        // 之前这里是静默退出——WB 关了以后点图标毫无反应，就是这个原因。
+                        let woke = deck_http::wake_existing();
+                        eprintln!("[deck] 已有实例在运行，已请求唤醒客户端（{woke}）；本次退出");
+                        if !woke {
+                            // 旧哨兵无响应（桥挂了）：让它退出，用户再点一次即可全新启动。
+                            eprintln!("[deck] 旧实例无响应，已请求结束，下次点击将全新启动");
+                            let _ = std::process::Command::new("taskkill")
+                                .args(["/IM", "workbuddy-task-assistant.exe", "/F"])
+                                .status();
+                        }
                         // 直接退进程：走 app.exit() 会被下面 ExitRequested 的拦截挡住。
                         std::process::exit(0);
                     }
