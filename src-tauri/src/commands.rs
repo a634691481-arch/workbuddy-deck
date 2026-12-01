@@ -895,6 +895,11 @@ pub async fn switch_workbuddy_account(app: tauri::AppHandle, account_id: String)
     // ① 先搬会话，认证一个字都没动。失败 = 什么都没发生，直接放弃本次切换。
     //    反过来的顺序（先认证后搬）就是上次事故的根。
     let mut moved: Option<wb_switch_core::modules::session::PoolMove> = None;
+    // 切换前源账号的可见条数：搬完必须 >= 它，否则就是搬失败（不能只看 UPDATE 是否报错）。
+    let source_visible = variant
+        .map(|v| wb_switch_core::modules::session::visible_session_count(v, &before_uid))
+        .unwrap_or(0);
+    let mut target_visible = 0usize;
     if !before_uid.is_empty() {
         let (from, to) = (before_uid.clone(), expected_uid.clone());
         let vv = variant.expect("有 before_uid 就必然有档位");
@@ -922,6 +927,40 @@ pub async fn switch_workbuddy_account(app: tauri::AppHandle, account_id: String)
 
         match result {
             Ok((pool, _backup)) => {
+                // 硬校验：目标账号可见条数不能少于源账号切换前的条数。
+                // 2026-12-01：之前只看 UPDATE 有没有报错，搬 0 条也算成功，
+                // 结果目标账号侧栏空白，看起来就是「会话全没了」。
+                target_visible = variant
+                    .map(|v| {
+                        wb_switch_core::modules::session::visible_session_count(v, &expected_uid)
+                    })
+                    .unwrap_or(0);
+                if source_visible > 0 && target_visible < source_visible {
+                    let vv = variant.expect("有划归就必然有档位");
+                    let (from, to) = (before_uid.clone(), expected_uid.clone());
+                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                        let _ = wb_switch_core::modules::session::reassign_session_pool(vv, &to, &from);
+                    })
+                    .await;
+                    let _ = app.emit(
+                        "switch-progress",
+                        json!({ "message": format!(
+                            "会话搬运校验失败（源 {source_visible} 条 → 目标 {target_visible} 条），已还原"
+                        ) }),
+                    );
+                    return json!({
+                        "ok": false,
+                        "error": format!(
+                            "会话搬运不完整：切换前 {source_visible} 条，目标账号只有 {target_visible} 条。已还原，未改账号。"
+                        ),
+                        "result": "blocked",
+                        "mode": "noop",
+                        "stage": "reassign",
+                        "identity": "",
+                        "costMs": started.elapsed().as_millis() as u64,
+                        "rolledBack": true,
+                    });
+                }
                 moved = Some(pool);
                 let _ = app.emit(
                     "switch-progress",
@@ -1044,6 +1083,25 @@ pub async fn switch_workbuddy_account(app: tauri::AppHandle, account_id: String)
         }
         if confirmed {
             mode = if restarted { "hot_restarted" } else { "hot" };
+            // 身份对了不代表列表刷出来了：DOM 一条没有就再 reload 一次，仍空则如实报。
+            if target_visible > 0 {
+                let mut items =
+                    wb_switch_core::modules::cdp::sidebar_item_count().await.unwrap_or(0);
+                if items == 0 {
+                    let _ = wb_switch_core::modules::cdp::reload_workbuddy_page().await;
+                    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+                    items = wb_switch_core::modules::cdp::sidebar_item_count()
+                        .await
+                        .unwrap_or(0);
+                }
+                if items == 0 {
+                    mode = "hot_empty_ui";
+                    let _ = app.emit(
+                        "switch-progress",
+                        json!({ "message": "账号已切换、会话已归属新账号，但客户端列表未加载：请按 Ctrl+R 刷新" }),
+                    );
+                }
+            }
             let _ = app.emit(
                 "switch-progress",
                 json!({ "message": if restarted {

@@ -360,6 +360,20 @@ pub async fn current_identity_uid() -> Option<String> {
 ///
 /// 口径见 [`PAGE_UID_JS`]：`accountSnapshot` 优先。只有老客户端没有该参数时才退回
 /// 全串搜索——那条路两个 uid 会同时命中，只能给出 `None`。
+/// 侧栏当前渲染出的会话条目数。用于切号后确认「界面确实加载了列表」。
+pub async fn sidebar_item_count() -> Option<usize> {
+    let session = workbuddy_page(false).await?;
+    let js = concat!(
+        "(function(){try{",
+        "var n=document.querySelectorAll('[class*=\"cb-agent-card\"],[class*=\"conversation-item\"]').length;",
+        "return String(n);}catch(e){return '';}})()"
+    );
+    match session.evaluate(js).await {
+        Ok(Value::String(raw)) => raw.parse::<usize>().ok(),
+        _ => None,
+    }
+}
+
 pub async fn probe_identity_uid(from_uid: &str, to_uid: &str) -> Option<bool> {
     if from_uid.is_empty() || to_uid.is_empty() || from_uid == to_uid {
         return None;

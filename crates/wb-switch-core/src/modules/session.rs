@@ -1128,6 +1128,27 @@ pub struct PoolMove {
     pub parked_spaces: usize,
 }
 
+/// 某 uid 名下**可见**会话数（`deleted_at is null`）。
+///
+/// 切号前后用它做硬校验：搬完目标账号的可见条数不能少于源账号切换前的条数，
+/// 少了就说明搬失败（库被占 / uid 对不上），必须还原，不能让用户看到空列表。
+pub fn visible_session_count(variant: WbVariant, uid: &str) -> usize {
+    if uid.is_empty() {
+        return 0;
+    }
+    let db = SessionPaths::for_variant(variant).workbuddy_db();
+    let Some(conn) = open_db(&db, true) else {
+        return 0;
+    };
+    conn.query_row(
+        "SELECT count(*) FROM sessions WHERE user_id = ?1 AND deleted_at IS NULL",
+        rusqlite::params![uid],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|n| n as usize)
+    .unwrap_or(0)
+}
+
 pub fn reassign_session_pool(
     variant: WbVariant,
     from_uid: &str,
