@@ -192,7 +192,7 @@ export function useUpdate() {
   async function restart() {
     if (installing.value || !isTauri() || !canPromptUpdate()) return;
     installing.value = true;
-    message.value = "";
+    message.value = "正在退出并安装，完成后会自动重启…";
     phase.value = "restarting";
     try {
       const result = await updateRestart();

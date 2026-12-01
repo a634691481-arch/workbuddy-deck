@@ -429,6 +429,13 @@ pub fn download(app: AppHandle) -> Value {
             Ok((update, bytes)) => {
                 // 插件 download 内部已验签：能走到这里就是「校验通过的完整安装包」。
                 // Update 对象要和字节一起留：install(bytes) 是它的方法。
+                // 落盘一份：进程若被重启，内存里的 PACKAGE 会丢，文件还在。
+                // 重启安装优先用内存，内存为空时回落到这个文件。
+                let staged = std::env::temp_dir()
+                    .join(format!("WorkBuddyDeck-Setup-{version}.exe"));
+                if std::fs::write(&staged, &bytes).is_ok() {
+                    trace(&format!("staged file {}", staged.display()));
+                }
                 if let Ok(mut slot) = PACKAGE.lock() {
                     *slot = Some((version.clone(), update, bytes));
                 }
@@ -472,6 +479,32 @@ pub fn download(app: AppHandle) -> Value {
 ///
 /// 顺序：等本进程退出 → `Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`
 /// → 拉起新 exe → 轮询 `/__deck_diag` 确认新版本起来了。日志写 %TEMP%\wbdeck-update.log。
+/// `%TEMP%` 里最新的 WorkBuddyDeck-Setup-*.exe（下载时落盘的那份）。
+#[cfg(target_os = "windows")]
+fn newest_staged_setup() -> Option<(String, std::path::PathBuf)> {
+    let dir = std::env::temp_dir();
+    let mut best: Option<(std::time::SystemTime, String, std::path::PathBuf)> = None;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        let name = path.file_name()?.to_string_lossy().to_string();
+        if !name.starts_with("WorkBuddyDeck-Setup-") || !name.ends_with(".exe") {
+            continue;
+        }
+        let version = name
+            .trim_start_matches("WorkBuddyDeck-Setup-")
+            .trim_end_matches(".exe")
+            .to_string();
+        let modified = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().map(|(t, _, _)| modified > *t).unwrap_or(true) {
+            best = Some((modified, version, path));
+        }
+    }
+    best.map(|(_, version, path)| (version, path))
+}
+
 #[cfg(target_os = "windows")]
 fn spawn_inno_update(setup: &std::path::Path) -> Result<(), String> {
     let q = |p: &std::path::Path| p.to_string_lossy().replace('\'', "''");
@@ -485,7 +518,7 @@ $exe = '{exe}'
 $log = '{log}'
 function Note($m) {{ "$([datetime]::Now.ToString('s')) $m" | Out-File -Append -Encoding utf8 $log }}
 Note "waiting for pid {pid}"
-for ($i = 0; $i -lt 120; $i++) {{
+for ($i = 0; $i -lt 30; $i++) {{
   if (-not (Get-Process -Id {pid} -ErrorAction SilentlyContinue)) {{ break }}
   Start-Sleep -Milliseconds 500
 }}
@@ -529,6 +562,30 @@ for ($i = 0; $i -lt 60; $i++) {{
 pub fn restart(app: AppHandle) -> Value {
     let package = PACKAGE.lock().ok().and_then(|mut g| g.take());
     let Some((version, update, bytes)) = package else {
+        // 进程重启过：内存包没了，但下载时落盘的文件还在。
+        #[cfg(target_os = "windows")]
+        {
+            let staged = newest_staged_setup();
+            if let Some((version, path)) = staged {
+                if INSTALLING.swap(true, Ordering::SeqCst) {
+                    return json!({ "ok": false, "error": "更新正在进行中" });
+                }
+                if let Err(error) = spawn_inno_update(&path) {
+                    INSTALLING.store(false, Ordering::SeqCst);
+                    return json!({ "ok": false, "error": error });
+                }
+                let _ = app.emit(
+                    "update://done",
+                    json!({ "ok": true, "version": version, "installing": true }),
+                );
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    // prevent_exit 会拦 app.exit()：无窗口模式下必须硬退。
+                    std::process::exit(0);
+                });
+                return json!({ "ok": true, "started": true, "fromFile": true });
+            }
+        }
         return json!({ "ok": false, "error": "没有可安装的更新包，请先下载更新包" });
     };
     if INSTALLING.swap(true, Ordering::SeqCst) {
@@ -556,7 +613,9 @@ pub fn restart(app: AppHandle) -> Value {
         // 给前端一帧时间收到事件，再退出让安装器接管。
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(Duration::from_millis(600)).await;
-            app.exit(0);
+            // app.exit() 会触发 ExitRequested，无窗口模式那段 prevent_exit 会把它拦下来，
+            // 脚本于是等到超时才装（表现为「点了没反应」）。这里必须硬退。
+            std::process::exit(0);
         });
         json!({ "ok": true, "started": true })
     }
