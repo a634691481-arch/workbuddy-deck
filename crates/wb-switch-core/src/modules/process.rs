@@ -162,6 +162,31 @@ fn windows_path(parts: &[&str]) -> PathBuf {
     PathBuf::from(parts.join("\\"))
 }
 
+/// 扫 `<base>\<product>\versions\*\<exe>`，按版本目录名倒序推进候选。
+fn push_versioned_candidates(push: &mut impl FnMut(PathBuf), base: &str, variant: WbVariant) {
+    for dir in variant.windows_image_names() {
+        let versions = std::path::Path::new(base).join(dir).join("versions");
+        let Ok(entries) = std::fs::read_dir(&versions) else {
+            continue;
+        };
+        let mut found: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect();
+        found.sort();
+        found.reverse();
+        for ver_dir in found {
+            for exe in windows_exe_names(variant) {
+                let candidate = ver_dir.join(&exe);
+                if candidate.is_file() {
+                    push(candidate);
+                }
+            }
+        }
+    }
+}
+
 /// 环境变量默认目录 + 盘符扫描候选（不访问文件系统，便于非 Windows 单测）。
 fn windows_fallback_exe_candidates(
     local_appdata: Option<&str>,
@@ -217,6 +242,15 @@ fn windows_fallback_exe_candidates(
             push_win_dir(&[&root, "Program Files", dir]);
         }
     }
+    for base in [program_files, program_files_x86]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        push_versioned_candidates(&mut push, base, variant);
+    }
+
     out
 }
 

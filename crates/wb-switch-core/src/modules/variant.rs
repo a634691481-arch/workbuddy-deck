@@ -30,8 +30,8 @@ const AI_AUTH_FILE_NAME: &str = "workbuddy-desktop-ai.info";
 const CN_DATA_ROOT: &str = ".workbuddy";
 const AI_DATA_ROOT: &str = ".workbuddy-ai";
 
-const CN_WINDOWS_IMAGES: [&str; 1] = ["WorkBuddy"];
-const AI_WINDOWS_IMAGES: [&str; 1] = ["WorkBuddyAI"];
+const CN_WINDOWS_IMAGES: [&str; 2] = ["WorkBuddy", "WorkBuddy-app"];
+const AI_WINDOWS_IMAGES: [&str; 2] = ["WorkBuddyAI", "WorkBuddyAI-app"];
 
 const CN_MACOS_APPS: [&str; 1] = ["WorkBuddy.app"];
 const AI_MACOS_APPS: [&str; 1] = ["WorkBuddy AI.app"];
