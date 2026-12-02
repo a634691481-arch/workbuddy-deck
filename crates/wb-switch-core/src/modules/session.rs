@@ -1128,6 +1128,237 @@ pub struct PoolMove {
     pub parked_spaces: usize,
 }
 
+
+/// 「替换式交接」结果：目标账号旧会话被软删，源账号会话复制一份新 id 过去。
+#[derive(Debug, Default, Clone)]
+pub struct CloneReport {
+    pub cloned_sessions: usize,
+    pub cloned_spaces: usize,
+    pub purged_sessions: usize,
+    pub purged_spaces: usize,
+    /// 软删目标账号旧数据时写入的时间戳；撤销时按它精确还原。
+    pub purge_ts: i64,
+    pub cloned_ids: Vec<String>,
+    pub backup: PathBuf,
+}
+
+/// 把 `from_uid` 名下**可见**的会话与空间复制给 `to_uid`（新建 id），
+/// 复制前先把 `to_uid` 名下旧数据软删（`deleted_at = now`）。
+///
+/// 语义（2026-12-02 用户定稿）：
+///   目标账号 = 切换前那一套；源账号原封不动；目标原有历史进软删，可回滚。
+///   —— 与 WorkDaddy 的 copy 语义一致，区别只是它会保留目标旧数据，这里按用户要求清空。
+///
+/// 失败即整体回滚（单事务）；备份在事务前完成。
+pub fn clone_pool_into(
+    variant: WbVariant,
+    from_uid: &str,
+    to_uid: &str,
+    purge_target: bool,
+) -> Result<CloneReport, String> {
+    if from_uid.is_empty() || to_uid.is_empty() || from_uid == to_uid {
+        return Err("源/目标账号无效或相同".into());
+    }
+    let paths = SessionPaths::for_variant(variant);
+    let db = paths.workbuddy_db();
+    if !db.exists() {
+        return Err("workbuddy.db 不存在".into());
+    }
+    let backup = crate::modules::config::backup_dir()
+        .join(format!("clone-preflight-{}", crate::modules::config::utc_iso()));
+    backup_workbuddy_db(&paths, &backup)?;
+    let mut report = clone_pool_into_at(&db, from_uid, to_uid, purge_target)?;
+    report.backup = backup;
+    Ok(report)
+}
+
+fn clone_pool_into_at(
+    db: &Path,
+    from_uid: &str,
+    to_uid: &str,
+    purge_target: bool,
+) -> Result<CloneReport, String> {
+    let mut conn = open_db(db, false).ok_or_else(|| "打开 workbuddy.db 失败".to_string())?;
+    let now = crate::modules::config::now_ms();
+    let mut report = CloneReport {
+        purge_ts: now,
+        ..Default::default()
+    };
+
+    // 先把表结构读出来：按列名克隆，客户端加字段也不会漏。
+    fn columns(conn: &rusqlite::Connection, table: &str) -> Result<Vec<String>, String> {
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .map_err(|error| format!("读 {table} 结构失败: {error}"))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|error| format!("读 {table} 列名失败: {error}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|error| format!("读 {table} 列名失败: {error}"))?);
+        }
+        Ok(out)
+    }
+
+    let space_cols = columns(&conn, "spaces")?;
+    let session_cols = columns(&conn, "sessions")?;
+    let space_placeholders = (1..=space_cols.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let session_placeholders = (1..=session_cols.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let tx = conn
+        .transaction()
+        .map_err(|error| format!("开启事务失败: {error}"))?;
+
+    if purge_target {
+        report.purged_sessions = tx
+            .execute(
+                "UPDATE sessions SET deleted_at = ?1 WHERE user_id = ?2 AND deleted_at IS NULL",
+                rusqlite::params![now, to_uid],
+            )
+            .map_err(|error| format!("清理目标会话失败: {error}"))?;
+        report.purged_spaces = tx
+            .execute(
+                "UPDATE spaces SET deleted_at = ?1 WHERE user_id = ?2 AND deleted_at IS NULL",
+                rusqlite::params![now, to_uid],
+            )
+            .map_err(|error| format!("清理目标空间失败: {error}"))?;
+    }
+
+    // 空间：先复制，拿到 旧 space_id -> 新 space_id 映射，供会话改写引用。
+    let mut space_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    {
+        let select = format!("SELECT {} FROM spaces WHERE user_id = ?1 AND deleted_at IS NULL",
+            space_cols.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(","));
+        let mut stmt = tx.prepare(&select).map_err(|error| format!("查源空间失败: {error}"))?;
+        let mut rows = stmt.query([from_uid]).map_err(|error| format!("查源空间失败: {error}"))?;
+        let mut pending: Vec<Vec<rusqlite::types::Value>> = Vec::new();
+        while let Some(row) = rows.next().map_err(|error| format!("读源空间失败: {error}"))? {
+            let mut vals = Vec::with_capacity(space_cols.len());
+            for i in 0..space_cols.len() {
+                vals.push(row.get::<_, rusqlite::types::Value>(i).unwrap_or(rusqlite::types::Value::Null));
+            }
+            pending.push(vals);
+        }
+        drop(rows);
+        drop(stmt);
+        for mut vals in pending {
+            let new_id = uuid::Uuid::new_v4().to_string();
+            let old_id = match vals.get(space_cols.iter().position(|c| c == "id").unwrap_or(0)) {
+                Some(rusqlite::types::Value::Text(text)) => text.clone(),
+                _ => continue,
+            };
+            for (i, col) in space_cols.iter().enumerate() {
+                match col.as_str() {
+                    "id" => vals[i] = rusqlite::types::Value::Text(new_id.clone()),
+                    "user_id" => vals[i] = rusqlite::types::Value::Text(to_uid.to_string()),
+                    "deleted_at" => vals[i] = rusqlite::types::Value::Null,
+                    "created_at" | "updated_at" => vals[i] = rusqlite::types::Value::Integer(now),
+                    _ => {}
+                }
+            }
+            let sql = format!(
+                "INSERT INTO spaces ({}) VALUES ({})",
+                space_cols.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(","),
+                space_placeholders
+            );
+            tx.execute(&sql, rusqlite::params_from_iter(vals.iter()))
+                .map_err(|error| format!("复制空间失败: {error}"))?;
+            space_map.insert(old_id, new_id);
+            report.cloned_spaces += 1;
+        }
+    }
+
+    // 会话：逐行克隆，改 id / user_id / space_id / 时间戳。
+    {
+        let select = format!(
+            "SELECT {} FROM sessions WHERE user_id = ?1 AND deleted_at IS NULL",
+            session_cols.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(",")
+        );
+        let mut stmt = tx.prepare(&select).map_err(|error| format!("查源会话失败: {error}"))?;
+        let mut rows = stmt.query([from_uid]).map_err(|error| format!("查源会话失败: {error}"))?;
+        let mut pending: Vec<Vec<rusqlite::types::Value>> = Vec::new();
+        while let Some(row) = rows.next().map_err(|error| format!("读源会话失败: {error}"))? {
+            let mut vals = Vec::with_capacity(session_cols.len());
+            for i in 0..session_cols.len() {
+                vals.push(row.get::<_, rusqlite::types::Value>(i).unwrap_or(rusqlite::types::Value::Null));
+            }
+            pending.push(vals);
+        }
+        drop(rows);
+        drop(stmt);
+        for mut vals in pending {
+            let new_id = uuid::Uuid::new_v4().to_string();
+            for (i, col) in session_cols.iter().enumerate() {
+                match col.as_str() {
+                    "id" => vals[i] = rusqlite::types::Value::Text(new_id.clone()),
+                    "user_id" => vals[i] = rusqlite::types::Value::Text(to_uid.to_string()),
+                    "space_id" => {
+                        if let rusqlite::types::Value::Text(old) = &vals[i] {
+                            vals[i] = match space_map.get(old) {
+                                Some(new_space) => rusqlite::types::Value::Text(new_space.clone()),
+                                None => rusqlite::types::Value::Null,
+                            };
+                        }
+                    }
+                    "deleted_at" => vals[i] = rusqlite::types::Value::Null,
+                    "updated_at" | "last_activity_at" => {
+                        vals[i] = rusqlite::types::Value::Integer(now)
+                    }
+                    _ => {}
+                }
+            }
+            let sql = format!(
+                "INSERT INTO sessions ({}) VALUES ({})",
+                session_cols.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(","),
+                session_placeholders
+            );
+            tx.execute(&sql, rusqlite::params_from_iter(vals.iter()))
+                .map_err(|error| format!("复制会话失败: {error}"))?;
+            report.cloned_ids.push(new_id);
+            report.cloned_sessions += 1;
+        }
+    }
+
+    tx.commit().map_err(|error| format!("提交失败: {error}"))?;
+    Ok(report)
+}
+
+/// 撤销 [`clone_pool_into`]：删掉刚克隆的行，并按 `purge_ts` 还原被软删的目标旧数据。
+pub fn undo_clone(variant: WbVariant, to_uid: &str, report: &CloneReport) -> Result<(), String> {
+    if report.cloned_ids.is_empty() && report.purge_ts == 0 {
+        return Ok(());
+    }
+    let db = SessionPaths::for_variant(variant).workbuddy_db();
+    let mut conn = open_db(&db, false).ok_or_else(|| "打开 workbuddy.db 失败".to_string())?;
+    let tx = conn
+        .transaction()
+        .map_err(|error| format!("开启事务失败: {error}"))?;
+    for id in &report.cloned_ids {
+        let _ = tx.execute("DELETE FROM sessions WHERE id = ?1", rusqlite::params![id]);
+    }
+    // 克隆出来的空间：按 user_id + 创建时间近似识别（id 不在旧表里，直接按 clone 新建的 created_at）
+    let _ = tx.execute(
+        "DELETE FROM spaces WHERE user_id = ?1 AND created_at = ?2",
+        rusqlite::params![to_uid, report.purge_ts],
+    );
+    let _ = tx.execute(
+        "UPDATE sessions SET deleted_at = NULL WHERE user_id = ?1 AND deleted_at = ?2",
+        rusqlite::params![to_uid, report.purge_ts],
+    );
+    let _ = tx.execute(
+        "UPDATE spaces SET deleted_at = NULL WHERE user_id = ?1 AND deleted_at = ?2",
+        rusqlite::params![to_uid, report.purge_ts],
+    );
+    tx.commit().map_err(|error| format!("提交失败: {error}"))?;
+    Ok(())
+}
+
 /// 某 uid 名下**可见**会话数（`deleted_at is null`）。
 ///
 /// 切号前后用它做硬校验：搬完目标账号的可见条数不能少于源账号切换前的条数，

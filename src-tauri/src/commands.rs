@@ -868,9 +868,7 @@ pub async fn switch_workbuddy_account(app: tauri::AppHandle, account_id: String)
         });
     }
 
-    // 「当前可见池」的 uid 以**页面身份**为准，取不到才退回 auth 文件。
-    // 2026-11-27 事故：只信 auth 文件时 uid 与库里实际归属不一致 → UPDATE 0 行，
-    // 认证却已切走，界面按新 uid 查库，看起来像「会话没了」。
+    // 当前可见池的 uid：页面身份优先，取不到退回 auth 文件。
     let page_uid = wb_switch_core::modules::cdp::current_identity_uid().await;
     let before_uid = page_uid
         .clone()
@@ -892,25 +890,23 @@ pub async fn switch_workbuddy_account(app: tauri::AppHandle, account_id: String)
         let _ = app_for_progress.emit("switch-progress", json!({ "message": message }));
     });
 
-    // ① 先搬会话，认证一个字都没动。失败 = 什么都没发生，直接放弃本次切换。
-    //    反过来的顺序（先认证后搬）就是上次事故的根。
-    let mut moved: Option<wb_switch_core::modules::session::PoolMove> = None;
-    // 切换前源账号的可见条数：搬完必须 >= 它，否则就是搬失败（不能只看 UPDATE 是否报错）。
+    // ① 交接：目标账号旧会话软删 → 源账号会话复制一份（新 id）过去。
+    //    源账号不动；目标原有数据可用 undo_clone 精确还原。
+    let mut cloned: Option<wb_switch_core::modules::session::CloneReport> = None;
     let source_visible = variant
         .map(|v| wb_switch_core::modules::session::visible_session_count(v, &before_uid))
         .unwrap_or(0);
-    let mut target_visible = 0usize;
     if !before_uid.is_empty() {
         let (from, to) = (before_uid.clone(), expected_uid.clone());
         let vv = variant.expect("有 before_uid 就必然有档位");
         let _ = app.emit(
             "switch-progress",
-            json!({ "message": "正在把上下文划归新账号…" }),
+            json!({ "message": "正在把当前会话交接给新账号…" }),
         );
         let result = tauri::async_runtime::spawn_blocking(move || {
             let mut last = String::new();
             for attempt in 0..4 {
-                match wb_switch_core::modules::session::reassign_session_pool(vv, &from, &to) {
+                match wb_switch_core::modules::session::clone_pool_into(vv, &from, &to, true) {
                     Ok(value) => return Ok(value),
                     Err(error) => {
                         last = error;
@@ -923,64 +919,62 @@ pub async fn switch_workbuddy_account(app: tauri::AppHandle, account_id: String)
             Err(last)
         })
         .await
-        .unwrap_or_else(|error| Err(format!("划归任务异常: {error}")));
+        .unwrap_or_else(|error| Err(format!("会话交接任务异常: {error}")));
 
         match result {
-            Ok((pool, _backup)) => {
-                // 硬校验：目标账号可见条数不能少于源账号切换前的条数。
-                // 2026-12-01：之前只看 UPDATE 有没有报错，搬 0 条也算成功，
-                // 结果目标账号侧栏空白，看起来就是「会话全没了」。
-                target_visible = variant
+            Ok(report) => {
+                let target_visible = variant
                     .map(|v| {
                         wb_switch_core::modules::session::visible_session_count(v, &expected_uid)
                     })
                     .unwrap_or(0);
                 if source_visible > 0 && target_visible < source_visible {
-                    let vv = variant.expect("有划归就必然有档位");
-                    let (from, to) = (before_uid.clone(), expected_uid.clone());
+                    let vv = variant.expect("有交接就必然有档位");
+                    let to = expected_uid.clone();
+                    let rollback = report.clone();
                     let _ = tauri::async_runtime::spawn_blocking(move || {
-                        let _ = wb_switch_core::modules::session::reassign_session_pool(vv, &to, &from);
+                        let _ = wb_switch_core::modules::session::undo_clone(vv, &to, &rollback);
                     })
                     .await;
                     let _ = app.emit(
                         "switch-progress",
                         json!({ "message": format!(
-                            "会话搬运校验失败（源 {source_visible} 条 → 目标 {target_visible} 条），已还原"
+                            "会话交接校验失败（源 {source_visible} 条 → 目标 {target_visible} 条），已还原"
                         ) }),
                     );
                     return json!({
                         "ok": false,
                         "error": format!(
-                            "会话搬运不完整：切换前 {source_visible} 条，目标账号只有 {target_visible} 条。已还原，未改账号。"
+                            "会话交接不完整：切换前 {source_visible} 条，目标账号只有 {target_visible} 条。已还原，未改账号。"
                         ),
                         "result": "blocked",
                         "mode": "noop",
-                        "stage": "reassign",
+                        "stage": "clone",
                         "identity": "",
                         "costMs": started.elapsed().as_millis() as u64,
                         "rolledBack": true,
                     });
                 }
-                moved = Some(pool);
                 let _ = app.emit(
                     "switch-progress",
                     json!({ "message": format!(
-                        "已划归 {} 条会话、{} 个空间；目标账号原有 {} 条已移入隔离区",
-                        pool.moved_sessions, pool.moved_spaces, pool.parked_sessions
+                        "已交接 {} 条会话、{} 个空间（目标账号原有 {} 条已移入回收区）",
+                        report.cloned_sessions, report.cloned_spaces, report.purged_sessions
                     ) }),
                 );
+                cloned = Some(report);
             }
             Err(error) => {
                 let _ = app.emit(
                     "switch-progress",
-                    json!({ "message": "会话库被占用，已放弃本次切换（账号与会话都没变）" }),
+                    json!({ "message": "会话交接失败，已放弃本次切换（账号与会话都没变）" }),
                 );
                 return json!({
                     "ok": false,
-                    "error": format!("会话库被占用，未做任何改动：{error}"),
+                    "error": format!("会话交接失败，未做任何改动：{error}"),
                     "result": "blocked",
                     "mode": "noop",
-                    "stage": "reassign",
+                    "stage": "clone",
                     "identity": "",
                     "costMs": started.elapsed().as_millis() as u64,
                     "rolledBack": false,
@@ -989,7 +983,7 @@ pub async fn switch_workbuddy_account(app: tauri::AppHandle, account_id: String)
         }
     }
 
-    // ② 写认证（core 只写认证 + 写后校验，restart=false，不关客户端）。
+    // ② 写认证（restart=false，不关客户端）。
     let switch_target_id = account_id.clone();
     let outcome = tauri::async_runtime::spawn_blocking(move || {
         switch::switch_account_detailed(Some(&progress), &switch_target_id, false, false, &[], &[], false)
@@ -1006,13 +1000,11 @@ pub async fn switch_workbuddy_account(app: tauri::AppHandle, account_id: String)
     };
 
     if !payload.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-        // 认证没写成：把已经搬过去的会话原样搬回来，回到切换前。
-        if let Some(pool) = moved {
-            let vv = variant.expect("有划归就必然有档位");
-            let (from, to) = (before_uid.clone(), expected_uid.clone());
+        if let Some(report) = cloned.clone() {
+            let vv = variant.expect("有交接就必然有档位");
+            let to = expected_uid.clone();
             let _ = tauri::async_runtime::spawn_blocking(move || {
-                let _ = wb_switch_core::modules::session::reassign_session_pool(vv, &to, &from);
-                pool
+                let _ = wb_switch_core::modules::session::undo_clone(vv, &to, &report);
             })
             .await;
             payload["rolledBack"] = json!(true);
@@ -1020,24 +1012,16 @@ pub async fn switch_workbuddy_account(app: tauri::AppHandle, account_id: String)
         payload["mode"] = json!("blocked");
         let _ = app.emit(
             "switch-progress",
-            json!({ "message": "写认证失败，已还原会话归属" }),
+            json!({ "message": "写认证失败，已还原目标账号的会话" }),
         );
         return payload;
     }
 
-    // ③ 刷新页面并核实身份。认证**已经**写成新账号了——从这一刻起绝不再回退会话归属。
-    //
-    // 2026-11-30 事故复盘：旧实现把探测到的 `Some(false)`（页面还是旧 uid）当成
-    // 「切换失败」，调 `reassign_session_pool(to, from)` 把刚划归过去的会话池搬回旧账号，
-    // 但认证留在新账号。结果：新账号按自己的 uid 查库 → 一条会话都没有，看起来就是
-    // 「切完账号会话全没了」。数据一直在，只是归属和登录身份错位。
-    //
-    // 现在的口径：认证写成功 = 数据归属必须跟着认证走，只能往前修（重启客户端让新认证
-    // 生效），不能往回退。探测不到就如实标 unverified，让人按 Ctrl+R。
+    // ③ 刷新页面；身份没跟上就重启客户端让认证生效（数据已归新账号，只能往前修）。
     let _ = wb_switch_core::modules::cdp::reload_workbuddy_page().await;
     let mut mode = "hot";
     let mut identity = "effective";
-    if moved.is_some() {
+    if cloned.is_some() {
         let mut confirmed = false;
         let mut restarted = false;
         for _ in 0..8 {
@@ -1050,7 +1034,6 @@ pub async fn switch_workbuddy_account(app: tauri::AppHandle, account_id: String)
             }
         }
         if !confirmed {
-            // 页面没跟上新认证：重启客户端让 auth 生效。数据已归新账号，重启只会让它变对。
             let _ = app.emit(
                 "switch-progress",
                 json!({ "message": "客户端未接受新身份，正在重启 WorkBuddy…" }),
@@ -1067,7 +1050,6 @@ pub async fn switch_workbuddy_account(app: tauri::AppHandle, account_id: String)
                     wb_switch_core::modules::process::restart_workbuddy_with_cdp(v, port, 15)
                 })
                 .await;
-                // 重启后旧 CDP 会话已失效：强制重连再探。
                 let _ = wb_switch_core::modules::cdp::workbuddy_page(true).await;
                 for _ in 0..20 {
                     tokio::time::sleep(std::time::Duration::from_millis(800)).await;
@@ -1083,7 +1065,9 @@ pub async fn switch_workbuddy_account(app: tauri::AppHandle, account_id: String)
         }
         if confirmed {
             mode = if restarted { "hot_restarted" } else { "hot" };
-            // 身份对了不代表列表刷出来了：DOM 一条没有就再 reload 一次，仍空则如实报。
+            let target_visible = variant
+                .map(|v| wb_switch_core::modules::session::visible_session_count(v, &expected_uid))
+                .unwrap_or(0);
             if target_visible > 0 {
                 let mut items =
                     wb_switch_core::modules::cdp::sidebar_item_count().await.unwrap_or(0);
@@ -1098,7 +1082,7 @@ pub async fn switch_workbuddy_account(app: tauri::AppHandle, account_id: String)
                     mode = "hot_empty_ui";
                     let _ = app.emit(
                         "switch-progress",
-                        json!({ "message": "账号已切换、会话已归属新账号，但客户端列表未加载：请按 Ctrl+R 刷新" }),
+                        json!({ "message": "账号已切换、会话已交接，但客户端列表未加载：请按 Ctrl+R 刷新" }),
                     );
                 }
             }
@@ -1115,12 +1099,12 @@ pub async fn switch_workbuddy_account(app: tauri::AppHandle, account_id: String)
             identity = "identity-unverified";
             let _ = app.emit(
                 "switch-progress",
-                json!({ "message": "已完成切换，数据已归属新账号；没探测到客户端身份，如界面仍是旧账号请按 Ctrl+R 或重开 WorkBuddy" }),
+                json!({ "message": "已完成切换，会话已交接；没探测到客户端身份，如界面仍是旧账号请按 Ctrl+R" }),
             );
         }
     }
 
-    // ④ 审计：热切换也留痕。
+    // ④ 审计
     let cost_ms = started.elapsed().as_millis() as i64;
     {
         use wb_switch_core::modules::switch_history::{record, SessionDigest, SwitchEntry};
@@ -1140,12 +1124,12 @@ pub async fn switch_workbuddy_account(app: tauri::AppHandle, account_id: String)
             from_uid: before_uid.clone(),
             from_label: String::new(),
             variant: variant.map(|v| v.as_str().to_string()).unwrap_or_default(),
-            mode: format!("replace-{mode}"),
+            mode: format!("clone-{mode}"),
             identity: identity.into(),
             cost_ms,
-            sessions: moved.map(|pool| SessionDigest {
-                copied: pool.moved_sessions as i64,
-                source_total: (pool.moved_sessions + pool.parked_sessions) as i64,
+            sessions: cloned.as_ref().map(|report| SessionDigest {
+                copied: report.cloned_sessions as i64,
+                source_total: source_visible as i64,
                 failed: 0,
                 replaced: true,
             }),
@@ -1155,13 +1139,12 @@ pub async fn switch_workbuddy_account(app: tauri::AppHandle, account_id: String)
 
     payload["mode"] = json!(mode);
     payload["costMs"] = json!(cost_ms);
-    if let Some(pool) = moved {
-        payload["sessionReassign"] = json!({
-            "ok": true,
-            "sessions": pool.moved_sessions,
-            "spaces": pool.moved_spaces,
-            "parkedSessions": pool.parked_sessions,
-            "parkedSpaces": pool.parked_spaces,
+    if let Some(report) = cloned {
+        payload["sessionClone"] = json!({
+            "clonedSessions": report.cloned_sessions,
+            "clonedSpaces": report.cloned_spaces,
+            "purgedSessions": report.purged_sessions,
+            "purgedSpaces": report.purged_spaces,
             "fromUid": before_uid,
             "toUid": expected_uid,
         });
