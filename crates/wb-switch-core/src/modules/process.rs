@@ -1360,11 +1360,11 @@ mod tests {
 
         assert_eq!(
             windows_exe_names(WbVariant::Ai),
-            vec!["WorkBuddyAI.exe".to_string()]
+            vec!["WorkBuddyAI.exe".to_string(), "WorkBuddyAI-app.exe".to_string()]
         );
         assert_eq!(
             windows_exe_names(WbVariant::Cn),
-            vec!["WorkBuddy.exe".to_string()]
+            vec!["WorkBuddy.exe".to_string(), "WorkBuddy-app.exe".to_string()]
         );
     }
 
@@ -1391,13 +1391,13 @@ mod tests {
     #[test]
     fn registry_probe_script_is_variant_scoped() {
         let ai = windows_registry_probe_script(WbVariant::Ai);
-        assert!(ai.contains("@('WorkBuddyAI.exe')"));
-        assert!(ai.contains("-notmatch 'WorkBuddyAI'"));
+        assert!(ai.contains("@('WorkBuddyAI.exe','WorkBuddyAI-app.exe')"));
+        assert!(ai.contains("-notmatch 'WorkBuddyAI|WorkBuddyAI-app'"));
         assert!(ai.contains("workbuddy-switch|wb-switch"), "自排除保留");
 
         let cn = windows_registry_probe_script(WbVariant::Cn);
-        assert!(cn.contains("@('WorkBuddy.exe')"));
-        assert!(cn.contains("-notmatch 'WorkBuddy'"));
+        assert!(cn.contains("@('WorkBuddy.exe','WorkBuddy-app.exe')"));
+        assert!(cn.contains("-notmatch 'WorkBuddy|WorkBuddy-app'"));
         assert!(!cn.contains("CodeBuddy.exe"));
     }
 

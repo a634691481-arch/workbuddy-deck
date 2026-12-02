@@ -870,12 +870,25 @@ pub async fn switch_workbuddy_account(app: tauri::AppHandle, account_id: String)
 
     // 当前可见池的 uid：页面身份优先，取不到退回 auth 文件。
     let page_uid = wb_switch_core::modules::cdp::current_identity_uid().await;
-    let before_uid = page_uid
-        .clone()
-        .or_else(|| {
-            variant.and_then(|v| auth_file::auth_identity_at(&auth_file::auth_file_path(v)))
-        })
-        .unwrap_or_default();
+    let auth_uid = variant
+        .and_then(|v| auth_file::auth_identity_at(&auth_file::auth_file_path(v)));
+    let count_for = |uid: &Option<String>| -> usize {
+        uid.as_deref()
+            .map(|u| {
+                variant
+                    .map(|v| wb_switch_core::modules::session::visible_session_count(v, u))
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0)
+    };
+    // 页面身份（accountSnapshot）在 reload 时不会变，可能过期；选**名下真有会话**的那个。
+    let before_uid = if count_for(&page_uid) >= count_for(&auth_uid) && count_for(&page_uid) > 0 {
+        page_uid.clone().unwrap_or_default()
+    } else if count_for(&auth_uid) > 0 {
+        auth_uid.clone().unwrap_or_default()
+    } else {
+        page_uid.clone().or(auth_uid.clone()).unwrap_or_default()
+    };
 
     if !before_uid.is_empty() && before_uid == expected_uid {
         return json!({
@@ -1017,13 +1030,12 @@ pub async fn switch_workbuddy_account(app: tauri::AppHandle, account_id: String)
         return payload;
     }
 
-    // ③ 刷新页面；身份没跟上就重启客户端让认证生效（数据已归新账号，只能往前修）。
+    // ③ 刷新页面。硬要求：全程不重启 WorkBuddy；身份探测只做提示。
     let _ = wb_switch_core::modules::cdp::reload_workbuddy_page().await;
     let mut mode = "hot";
     let mut identity = "effective";
     if cloned.is_some() {
         let mut confirmed = false;
-        let mut restarted = false;
         for _ in 0..8 {
             tokio::time::sleep(std::time::Duration::from_millis(700)).await;
             if wb_switch_core::modules::cdp::probe_identity_uid(&before_uid, &expected_uid).await
@@ -1034,37 +1046,17 @@ pub async fn switch_workbuddy_account(app: tauri::AppHandle, account_id: String)
             }
         }
         if !confirmed {
+            // 硬要求：切号绝不重启 WB。reload 不改变 URL 里的 accountSnapshot，
+            // 探测读到旧 uid 是预期现象；认证文件已经写好，页面按新账号查库即可。
+            mode = "hot_unverified";
+            identity = "identity-unverified";
             let _ = app.emit(
                 "switch-progress",
-                json!({ "message": "客户端未接受新身份，正在重启 WorkBuddy…" }),
+                json!({ "message": "账号已切换，会话已交接；如界面仍是旧账号请按 Ctrl+R 刷新（不会重启客户端）" }),
             );
-            if let Some(v) = variant {
-                restarted = true;
-                let port = wb_switch_core::modules::config::load_cdp_config()
-                    .get("ports")
-                    .and_then(|value| value.as_array())
-                    .and_then(|rows| rows.first())
-                    .and_then(|value| value.as_u64())
-                    .unwrap_or(9222) as u16;
-                let _ = tauri::async_runtime::spawn_blocking(move || {
-                    wb_switch_core::modules::process::restart_workbuddy_with_cdp(v, port, 15)
-                })
-                .await;
-                let _ = wb_switch_core::modules::cdp::workbuddy_page(true).await;
-                for _ in 0..20 {
-                    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-                    if wb_switch_core::modules::cdp::probe_identity_uid(&before_uid, &expected_uid)
-                        .await
-                        == Some(true)
-                    {
-                        confirmed = true;
-                        break;
-                    }
-                }
-            }
         }
         if confirmed {
-            mode = if restarted { "hot_restarted" } else { "hot" };
+            mode = "hot";
             let target_visible = variant
                 .map(|v| wb_switch_core::modules::session::visible_session_count(v, &expected_uid))
                 .unwrap_or(0);
@@ -1088,18 +1080,7 @@ pub async fn switch_workbuddy_account(app: tauri::AppHandle, account_id: String)
             }
             let _ = app.emit(
                 "switch-progress",
-                json!({ "message": if restarted {
-                    "已重启客户端并确认新身份"
-                } else {
-                    "已切换到新账号"
-                } }),
-            );
-        } else {
-            mode = "hot_unverified";
-            identity = "identity-unverified";
-            let _ = app.emit(
-                "switch-progress",
-                json!({ "message": "已完成切换，会话已交接；没探测到客户端身份，如界面仍是旧账号请按 Ctrl+R" }),
+                json!({ "message": "已切换到新账号" }),
             );
         }
     }

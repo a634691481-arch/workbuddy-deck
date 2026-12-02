@@ -479,11 +479,11 @@ mod tests {
 
         assert_eq!(
             WbVariant::Cn.windows_image_names(),
-            ["WorkBuddy"].as_slice()
+            ["WorkBuddy", "WorkBuddy-app"].as_slice()
         );
         assert_eq!(
             WbVariant::Ai.windows_image_names(),
-            ["WorkBuddyAI"].as_slice()
+            ["WorkBuddyAI", "WorkBuddyAI-app"].as_slice()
         );
         assert_eq!(
             WbVariant::Cn.macos_app_names(),

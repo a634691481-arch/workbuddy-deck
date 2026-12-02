@@ -1139,6 +1139,9 @@ pub struct CloneReport {
     /// 软删目标账号旧数据时写入的时间戳；撤销时按它精确还原。
     pub purge_ts: i64,
     pub cloned_ids: Vec<String>,
+    /// 旧会话 id -> 新会话 id，用于复制/撤销附件目录。
+    pub id_map: Vec<(String, String)>,
+    pub copied_files: usize,
     pub backup: PathBuf,
 }
 
@@ -1167,13 +1170,15 @@ pub fn clone_pool_into(
     let backup = crate::modules::config::backup_dir()
         .join(format!("clone-preflight-{}", crate::modules::config::utc_iso()));
     backup_workbuddy_db(&paths, &backup)?;
-    let mut report = clone_pool_into_at(&db, from_uid, to_uid, purge_target)?;
+    let home = variant.data_root();
+    let mut report = clone_pool_into_at(&db, &home, from_uid, to_uid, purge_target)?;
     report.backup = backup;
     Ok(report)
 }
 
 fn clone_pool_into_at(
     db: &Path,
+    home: &Path,
     from_uid: &str,
     to_uid: &str,
     purge_target: bool,
@@ -1294,6 +1299,10 @@ fn clone_pool_into_at(
         drop(stmt);
         for mut vals in pending {
             let new_id = uuid::Uuid::new_v4().to_string();
+            let old_id = match vals.get(session_cols.iter().position(|c| c == "id").unwrap_or(0)) {
+                Some(rusqlite::types::Value::Text(text)) => text.clone(),
+                _ => String::new(),
+            };
             for (i, col) in session_cols.iter().enumerate() {
                 match col.as_str() {
                     "id" => vals[i] = rusqlite::types::Value::Text(new_id.clone()),
@@ -1320,14 +1329,94 @@ fn clone_pool_into_at(
             );
             tx.execute(&sql, rusqlite::params_from_iter(vals.iter()))
                 .map_err(|error| format!("复制会话失败: {error}"))?;
+            if !old_id.is_empty() {
+                report.id_map.push((old_id, new_id.clone()));
+            }
             report.cloned_ids.push(new_id);
             report.cloned_sessions += 1;
         }
     }
 
-    tx.commit().map_err(|error| format!("提交失败: {error}"))?;
+
+    // 会话正文/附件不在 SQLite 里，按 WorkDaddy 的路径口径逐个复制。
+    for (old_id, new_id) in &report.id_map {
+        report.copied_files += copy_session_files(&home, old_id, new_id);
+    }
     Ok(report)
 }
+
+/// 复制会话正文/附件目录，返回成功复制的项数。
+fn copy_session_files(home: &std::path::Path, old_id: &str, new_id: &str) -> usize {
+    fn copy_one(from: &std::path::Path, to: &std::path::Path) -> bool {
+        if !from.exists() || from == to {
+            return false;
+        }
+        if let Some(parent) = to.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if from.is_dir() {
+            copy_dir_recursive(from, to).is_ok()
+        } else {
+            std::fs::copy(from, to).is_ok()
+        }
+    }
+    fn copy_dir_recursive(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            let src = entry.path();
+            let dst = to.join(entry.file_name());
+            if src.is_dir() {
+                copy_dir_recursive(&src, &dst)?;
+            } else {
+                std::fs::copy(&src, &dst)?;
+            }
+        }
+        Ok(())
+    }
+
+    let mut count = 0;
+    let projects = home.join("projects");
+    if let Ok(entries) = std::fs::read_dir(&projects) {
+        for entry in entries.flatten() {
+            if !entry.path().is_dir() {
+                continue;
+            }
+            let dir = entry.path();
+            if copy_one(
+                &dir.join(format!("{old_id}.jsonl")),
+                &dir.join(format!("{new_id}.jsonl")),
+            ) {
+                count += 1;
+            }
+            if copy_one(&dir.join(old_id), &dir.join(new_id)) {
+                count += 1;
+            }
+        }
+    }
+    for rel in [
+        format!("workspace/sessions/{old_id}"),
+        format!("tasks/{old_id}"),
+        format!("file-history/{old_id}"),
+    ] {
+        if copy_one(&home.join(&rel), &home.join(rel.replace(old_id, new_id))) {
+            count += 1;
+        }
+    }
+    let from_index = home.join(format!("artifact-index/{old_id}.json"));
+    let to_index = home.join(format!("artifact-index/{new_id}.json"));
+    if from_index.exists() {
+        if let Ok(raw) = std::fs::read_to_string(&from_index) {
+            let needle = format!("\\\"ownerConversationId\\\":\\\"{old_id}\\\"");
+            let replacement = format!("\\\"ownerConversationId\\\":\\\"{new_id}\\\"");
+            let text = raw.replace(&needle, &replacement);
+            let _ = std::fs::write(&to_index, text);
+            count += 1;
+        }
+    }
+    count
+}
+
 
 /// 撤销 [`clone_pool_into`]：删掉刚克隆的行，并按 `purge_ts` 还原被软删的目标旧数据。
 pub fn undo_clone(variant: WbVariant, to_uid: &str, report: &CloneReport) -> Result<(), String> {
@@ -1342,6 +1431,24 @@ pub fn undo_clone(variant: WbVariant, to_uid: &str, report: &CloneReport) -> Res
     for id in &report.cloned_ids {
         let _ = tx.execute("DELETE FROM sessions WHERE id = ?1", rusqlite::params![id]);
     }
+    let home = variant.data_root();
+    for (_, new_id) in &report.id_map {
+        let projects = home.join("projects");
+        if let Ok(entries) = std::fs::read_dir(&projects) {
+            for entry in entries.flatten() {
+                if !entry.path().is_dir() {
+                    continue;
+                }
+                let _ = std::fs::remove_file(entry.path().join(format!("{new_id}.jsonl")));
+                let _ = std::fs::remove_dir_all(entry.path().join(new_id));
+            }
+        }
+        let _ = std::fs::remove_dir_all(home.join(format!("workspace/sessions/{new_id}")));
+        let _ = std::fs::remove_dir_all(home.join(format!("tasks/{new_id}")));
+        let _ = std::fs::remove_dir_all(home.join(format!("file-history/{new_id}")));
+        let _ = std::fs::remove_file(home.join(format!("artifact-index/{new_id}.json")));
+    }
+
     // 克隆出来的空间：按 user_id + 创建时间近似识别（id 不在旧表里，直接按 clone 新建的 created_at）
     let _ = tx.execute(
         "DELETE FROM spaces WHERE user_id = ?1 AND created_at = ?2",
