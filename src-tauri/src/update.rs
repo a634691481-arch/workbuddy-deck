@@ -471,14 +471,15 @@ pub fn download(app: AppHandle) -> Value {
     json!({ "ok": true, "started": true })
 }
 
-/// 安装已暂存的包并重启。
+/// 安装已暂存的包并重启（Windows）。
 ///
-/// 2026-11-27 对齐 WorkDaddy：**安装动作交给独立脚本**，不再调用
-/// tauri-plugin-updater 的 `install()`——它按 NSIS 的 `/S` 静默参数执行，而发行包是
-/// Inno Setup，参数对不上会弹向导、装出第二份程序。
+/// 2026-12-02 定稿：**发行与更新统一走 NSIS**。之前同时维护 Inno，CI 产不出包时
+/// `latest.json` 落到 NSIS，而安装参数仍是 Inno 的 `/VERYSILENT`——NSIS 不认，
+/// 走交互模式、窗口被隐藏，安装器永远不退出（界面卡 100%，日志卡在 running installer）。
 ///
-/// 顺序：等本进程退出 → `Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`
-/// → 拉起新 exe → 轮询 `/__deck_diag` 确认新版本起来了。日志写 %TEMP%\wbdeck-update.log。
+/// 现在按**包内容**选参数：含 `Nullsoft` 用 `/S`，含 `Inno Setup` 用 `/VERYSILENT`，
+/// 两种情况都静默。老用户机器上残留的 Inno 版由脚本先调它的 uninstaller 卸掉，
+/// 避免出现两份程序抢 17653。
 /// `%TEMP%` 里最新的 WorkBuddyDeck-Setup-*.exe（下载时落盘的那份）。
 #[cfg(target_os = "windows")]
 fn newest_staged_setup() -> Option<(String, std::path::PathBuf)> {
@@ -511,22 +512,53 @@ fn spawn_inno_update(setup: &std::path::Path) -> Result<(), String> {
     let log = std::env::temp_dir().join("wbdeck-update.log");
     let exe = std::env::current_exe().map_err(|e| format!("取当前 exe 失败: {e}"))?;
     let script_path = std::env::temp_dir().join("wbdeck-apply-update.ps1");
+
+    // 按文件内容判断安装器类型：NSIS 的静默参数是 /S，Inno 是 /VERYSILENT。
+    let mut kind = "nsis";
+    if let Ok(bytes) = std::fs::read(setup) {
+        let head = &bytes[..bytes.len().min(4 * 1024 * 1024)];
+        let text = String::from_utf8_lossy(head);
+        if text.contains("Inno Setup") {
+            kind = "inno";
+        } else if !text.contains("Nullsoft") {
+            kind = "inno";
+        }
+    }
+    let args = if kind == "inno" {
+        "'/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART'"
+    } else {
+        "'/S'"
+    };
+
     let script = format!(
         r#"$ErrorActionPreference = 'Continue'
 $setup = '{setup}'
 $exe = '{exe}'
 $log = '{log}'
 function Note($m) {{ "$([datetime]::Now.ToString('s')) $m" | Out-File -Append -Encoding utf8 $log }}
-Note "waiting for pid {pid}"
+Note "kind={kind} waiting for pid {pid}"
 for ($i = 0; $i -lt 30; $i++) {{
   if (-not (Get-Process -Id {pid} -ErrorAction SilentlyContinue)) {{ break }}
   Start-Sleep -Milliseconds 500
 }}
+# 老版是 Inno 装的：先静默卸掉，避免 NSIS 装出第二份程序
+$oldUnins = Join-Path $env:LOCALAPPDATA 'Programs\WorkBuddy Deck\unins000.exe'
+if (Test-Path $oldUnins) {{
+  Note 'removing old inno install'
+  try {{ Start-Process -FilePath $oldUnins -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -WindowStyle Hidden | Out-Null }} catch {{ Note "uninstall failed: $($_.Exception.Message)" }}
+}}
 Note "running installer"
-$p = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -PassThru -Wait -WindowStyle Hidden
-Note "installer exit $($p.ExitCode)"
+try {{
+  $p = Start-Process -FilePath $setup -ArgumentList {args} -PassThru -Wait -WindowStyle Hidden -ErrorAction Stop
+  Note "installer exit $($p.ExitCode)"
+}} catch {{
+  Note "installer failed: $($_.Exception.Message)"
+}}
 Start-Sleep -Seconds 2
-if (Test-Path $exe) {{ Start-Process -FilePath $exe -WindowStyle Hidden | Out-Null; Note 'app started' }}
+$candidates = @($exe, (Join-Path $env:LOCALAPPDATA 'WorkBuddy Deck\workbuddy-task-assistant.exe'), (Join-Path $env:LOCALAPPDATA 'Programs\WorkBuddy Deck\workbuddy-task-assistant.exe'))
+foreach ($c in $candidates) {{
+  if (Test-Path $c) {{ Start-Process -FilePath $c -WindowStyle Hidden | Out-Null; Note "app started: $c"; break }}
+}}
 for ($i = 0; $i -lt 60; $i++) {{
   try {{
     $r = Invoke-RestMethod 'http://127.0.0.1:17653/__deck_diag' -TimeoutSec 2
@@ -539,6 +571,8 @@ for ($i = 0; $i -lt 60; $i++) {{
         exe = q(&exe),
         log = q(&log),
         pid = std::process::id(),
+        kind = kind,
+        args = args,
     );
     std::fs::write(&script_path, script).map_err(|e| format!("写更新脚本失败: {e}"))?;
     use std::os::windows::process::CommandExt;
