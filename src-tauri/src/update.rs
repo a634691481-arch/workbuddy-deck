@@ -518,11 +518,8 @@ fn spawn_inno_update(setup: &std::path::Path) -> Result<(), String> {
     if let Ok(bytes) = std::fs::read(setup) {
         let head = &bytes[..bytes.len().min(4 * 1024 * 1024)];
         let text = String::from_utf8_lossy(head);
-        if text.contains("Inno Setup") {
-            kind = "inno";
-        } else if !text.contains("Nullsoft") {
-            kind = "inno";
-        }
+        // 只有明确是 NSIS 才用 /S；其余一律按 Inno 的静默参数处理。
+        kind = if text.contains("Nullsoft") { "nsis" } else { "inno" };
     }
     let args = if kind == "inno" {
         "'/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART'"
