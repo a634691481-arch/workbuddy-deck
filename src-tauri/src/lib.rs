@@ -182,6 +182,8 @@ pub fn run() {
             // 启动器前置校验（2026-11-21 打包分发）：官方客户端没装弹窗退出；
             // 运行中提示先关闭；未运行直接带调试端口拉起 —— 之后 widget 守护负责注入。
             launcher::spawn_preflight(app.handle().clone());
+            // 上次更新脚本的结果：失败要留痕，不能让用户只看到「版本又变回去了」。
+            let _ = update::consume_update_status();
 
 
             // 限流巡检：默认关闭，开启后每 2 分钟判定一次

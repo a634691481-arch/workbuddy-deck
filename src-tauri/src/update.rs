@@ -532,34 +532,63 @@ fn spawn_inno_update(setup: &std::path::Path) -> Result<(), String> {
 $setup = '{setup}'
 $exe = '{exe}'
 $log = '{log}'
+$status = '{status}'
 function Note($m) {{ "$([datetime]::Now.ToString('s')) $m" | Out-File -Append -Encoding utf8 $log }}
+function Status($ok, $extra) {{
+  $payload = @{{ ok = $ok; ts = (Get-Date).ToString('s'); detail = $extra }} | ConvertTo-Json -Compress
+  [IO.File]::WriteAllText($status, $payload)
+}}
+Status $false 'started'
 Note "kind={kind} waiting for pid {pid}"
 for ($i = 0; $i -lt 30; $i++) {{
   if (-not (Get-Process -Id {pid} -ErrorAction SilentlyContinue)) {{ break }}
   Start-Sleep -Milliseconds 500
 }}
-# 老版是 Inno 装的：先静默卸掉，避免 NSIS 装出第二份程序
-$oldUnins = Join-Path $env:LOCALAPPDATA 'Programs\WorkBuddy Deck\unins000.exe'
-if (Test-Path $oldUnins) {{
-  Note 'removing old inno install'
-  try {{ Start-Process -FilePath $oldUnins -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -WindowStyle Hidden | Out-Null }} catch {{ Note "uninstall failed: $($_.Exception.Message)" }}
-}}
-Note "running installer"
+# 关键：结束所有实例。只等父进程不够——第二个实例仍锁着 exe，NSIS 会直接中止（exit 2）。
+Get-Process -Name 'workbuddy-task-assistant' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Seconds 1
+
+# 从注册表找真实的卸载器（用户可能装在 D 盘，硬编码 C 盘路径找不到）
+$entry = $null
 try {{
-  $p = Start-Process -FilePath $setup -ArgumentList {args} -PassThru -Wait -WindowStyle Hidden -ErrorAction Stop
-  Note "installer exit $($p.ExitCode)"
+  $entry = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+    Where-Object {{ $_.DisplayName -like 'WorkBuddy Deck*' }} | Select-Object -First 1
+}} catch {{}}
+if ($entry -and $entry.UninstallString) {{
+  $unins = ($entry.UninstallString -replace '"','').Trim()
+  if (Test-Path $unins) {{
+    Note "removing old install: $unins"
+    try {{ Start-Process -FilePath $unins -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -WindowStyle Hidden | Out-Null }} catch {{ Note "uninstall failed: $($_.Exception.Message)" }}
+    Start-Sleep -Seconds 1
+  }}
+}}
+
+Note "running installer"
+$exit = -1
+try {{
+  $proc = Start-Process -FilePath $setup -ArgumentList {args} -PassThru -Wait -WindowStyle Hidden -ErrorAction Stop
+  $exit = $proc.ExitCode
+  Note "installer exit $exit"
 }} catch {{
   Note "installer failed: $($_.Exception.Message)"
 }}
-Start-Sleep -Seconds 2
-$candidates = @($exe, (Join-Path $env:LOCALAPPDATA 'WorkBuddy Deck\workbuddy-task-assistant.exe'), (Join-Path $env:LOCALAPPDATA 'Programs\WorkBuddy Deck\workbuddy-task-assistant.exe'))
-foreach ($c in $candidates) {{
-  if (Test-Path $c) {{ Start-Process -FilePath $c -WindowStyle Hidden | Out-Null; Note "app started: $c"; break }}
+if ($exit -ne 0) {{
+  Status $false "installer exit $exit"
+  Note "ABORT: installer failed, old version left untouched"
+  exit 1
 }}
+Start-Sleep -Seconds 2
+$candidates = @((Join-Path $env:LOCALAPPDATA 'WorkBuddy Deck\workbuddy-task-assistant.exe'), (Join-Path $env:LOCALAPPDATA 'Programs\WorkBuddy Deck\workbuddy-task-assistant.exe'), $exe)
+$started = $false
+foreach ($c in $candidates) {{
+  if (Test-Path $c) {{ Start-Process -FilePath $c -WindowStyle Hidden | Out-Null; Note "app started: $c"; $started = $true; break }}
+}}
+if (-not $started) {{ Status $false 'installed but exe not found'; exit 1 }}
 for ($i = 0; $i -lt 60; $i++) {{
   try {{
     $r = Invoke-RestMethod 'http://127.0.0.1:17653/__deck_diag' -TimeoutSec 2
     Note "ready version=$($r.version)"
+    Status $true "version=$($r.version)"
     break
   }} catch {{ Start-Sleep -Seconds 1 }}
 }}
@@ -567,6 +596,7 @@ for ($i = 0; $i -lt 60; $i++) {{
         setup = q(setup),
         exe = q(&exe),
         log = q(&log),
+        status = q(&std::env::temp_dir().join("wbdeck-update-status.json")),
         pid = std::process::id(),
         kind = kind,
         args = args,
@@ -780,3 +810,25 @@ mod tests {
         assert!(is_loopback(&mirror));
     }
 }
+
+/// 读取并删除上次更新脚本留下的状态；失败时落一条通知，避免用户只看到「又变回旧版」。
+pub fn consume_update_status() -> Option<Value> {
+    let path = std::env::temp_dir().join("wbdeck-update-status.json");
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    let value: Value = serde_json::from_str(&raw).ok()?;
+    let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(true);
+    if !ok {
+        let detail = value.get("detail").and_then(Value::as_str).unwrap_or("unknown");
+        trace(&format!("update failed: {detail}"));
+        let _ = notifications::record(
+            "error",
+            "更新失败",
+            Some(&format!("上次更新未完成（{detail}），已保留原版本")),
+        );
+    } else {
+        trace(&format!("update ok: {}", value.get("detail").and_then(Value::as_str).unwrap_or("")));
+    }
+    Some(value)
+}
+
