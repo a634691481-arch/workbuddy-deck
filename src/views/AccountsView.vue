@@ -34,6 +34,7 @@ import {
   importLocalAccounts,
   refreshAllTokens,
   switchWorkbuddyAccount,
+  creditStatistics,
   workbuddyStatus,
   type AccountForecastRow,
   type AccountHealth,
@@ -255,9 +256,34 @@ async function importLocal(silent = false) {
   }
 }
 
+/** 今日签到状态：来自积分统计的 checkinStatusToday（success/already=已签，error=失败，缺省=未签）。 */
+const checkinTodayMap = ref<Record<string, string | null>>({});
+
+const checkinLabel = (row: { accountId: string }): "yes" | "no" | null => {
+  const raw = checkinTodayMap.value[row.accountId];
+  if (raw === undefined) return null;
+  if (raw === "success" || raw === "already") return "yes";
+  if (raw === "error") return "no";
+  return null;
+};
+
+async function loadCheckinToday() {
+  try {
+    const stats = await creditStatistics(false);
+    const next: Record<string, string | null> = {};
+    for (const row of stats.accounts ?? []) {
+      if (row.accountId) next[row.accountId] = row.checkinStatusToday ?? null;
+    }
+    checkinTodayMap.value = next;
+  } catch {
+    // 统计接口失败不影响账号列表：徽标不显示即可
+  }
+}
+
 onMounted(async () => {
   // 先补一次本机登录态（静默），再本地秒开；没装过 workbuddy-switch 的用户靠这一步才有账号
   await importLocal(true);
+  void loadCheckinToday();
   // 先本地秒开，再后台补官方口径（失败不覆盖本地结果）；当前登录态并行查
   await load(false);
   void loadWbStatus();
@@ -1013,6 +1039,20 @@ async function doSwitch() {
               </span>
               <span v-else-if="isPriority(row)" class="shrink-0 text-[10px] text-muted-foreground max-[720px]:hidden">
                 {{ t("ac.priority") }}
+              </span>
+              <span
+                v-if="checkinLabel(row) === 'yes'"
+                class="shrink-0 border border-muted-foreground/40 px-1 text-[9px] leading-4 text-muted-foreground"
+                :title="t('ac.checkinYes')"
+              >
+                {{ t("ac.checkinYes") }}
+              </span>
+              <span
+                v-else-if="checkinLabel(row) === 'no'"
+                class="shrink-0 border border-hazard px-1 text-[9px] leading-4 text-hazard"
+                :title="t('ac.checkinNo')"
+              >
+                {{ t("ac.checkinNo") }}
               </span>
               <span
                 v-if="activeLimits(row).length > 0"
