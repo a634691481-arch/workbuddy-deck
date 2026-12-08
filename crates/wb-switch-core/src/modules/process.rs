@@ -100,7 +100,12 @@ fn image_name_from_path_str(s: &str) -> &str {
 /// 本工具自身的映像名（忽略 .exe、大小写）。
 pub(crate) fn is_self_image_name(name: &str) -> bool {
     let stem = image_stem(image_name_from_path_str(name));
-    stem.eq_ignore_ascii_case("workbuddy-switch") || stem.eq_ignore_ascii_case("wb-switch")
+    // 本项目打包名是 workbuddy-task-assistant.exe：只认 workbuddy-switch 会把它当客户端杀掉，
+    // 切号重启后注入守护随之消失（2026-12-08 现场：Deck 进程不见了、9222 也没起来）。
+    matches!(
+        stem.to_ascii_lowercase().as_str(),
+        "workbuddy-switch" | "wb-switch" | "workbuddy-task-assistant" | "workbuddy-deck"
+    )
 }
 
 /// 精确匹配本档位的 WorkBuddy 映像，禁止子串命中其它档位或 workbuddy-switch。

@@ -341,6 +341,22 @@ impl SwitchDiagnostics {
 }
 
 /// 带诊断的切换。返回值恒非 Err（业务失败体现在诊断里），只是把两个结果分开给。
+/// 切号后拉起客户端：必须带调试端口，否则重启后的 WB 没有 CDP，
+/// 注入守护无法工作（2026-12-08 现场：切完只剩裸客户端，悬浮图标不见了）。
+fn launch_with_cdp(variant: WbVariant, progress: &dyn Fn(&str)) -> Result<(), String> {
+    let port = crate::modules::config::load_cdp_config()
+        .get("ports")
+        .and_then(|value| value.as_array())
+        .and_then(|rows| rows.first())
+        .and_then(|value| value.as_u64())
+        .unwrap_or(9222) as u16;
+    crate::modules::process::launch_workbuddy_args(
+        variant,
+        &[format!("--remote-debugging-port={port}")],
+        Some(progress),
+    )
+}
+
 pub fn switch_account_detailed(
     progress_fn: Option<&ProgressFn>,
     account_id: &str,
@@ -644,7 +660,7 @@ fn switch_account_inner(
         trace.rolled_back = restore_auth_snapshot(variant, auth_snapshot);
         // 已经关了 WorkBuddy：还原认证后必须尽力拉起来，否则用户面对的是「软件没开」。
         let relaunched = if restart {
-            launch_workbuddy(variant, Some(&progress)).is_ok()
+            launch_with_cdp(variant, &progress).is_ok()
         } else {
             false
         };
@@ -676,7 +692,7 @@ fn switch_account_inner(
             .unwrap_or_else(|| "<读取失败>".to_string());
         trace.rolled_back = restore_auth_snapshot(variant, auth_snapshot);
         let relaunched = if restart {
-            launch_workbuddy(variant, Some(&progress)).is_ok()
+            launch_with_cdp(variant, &progress).is_ok()
         } else {
             false
         };
@@ -752,7 +768,7 @@ fn switch_account_inner(
     if restart {
         progress("正在启动 WorkBuddy…");
         trace.stage = "launch";
-        if let Err(error) = launch_workbuddy(variant, Some(&progress)) {
+        if let Err(error) = launch_with_cdp(variant, &progress) {
             // 认证已写对、身份已校验通过：不回滚。回滚等于把一次成功的切换作废，
             // 用户反而要重来一遍。只如实报告「账号已切换但没启动起来」。
             return Err(format!("账号已切换到目标账号，但启动 WorkBuddy 失败：{error}"));
